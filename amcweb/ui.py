@@ -324,6 +324,18 @@ def _user_colors(store):
     return _user_colors_cached(store.kind, names)
 
 
+def _refresh_tracker_dates(store, run_movies):
+    """Movies already on the shared list get any new show dates this run found."""
+    found = {m.get("amc_movie_id"): {to_date(d) for d in m["dates"]} for m in run_movies}
+    changed = 0
+    for t in store.list_tracker():
+        new = found.get(t["amc_movie_id"], set()) - set(t["dates"])
+        if new:
+            store.add_dates(t["id"], sorted(new))
+            changed += 1
+    return changed
+
+
 def _today():
     """Today in the viewer's time zone (falls back to the server's)."""
     from datetime import date as _date, datetime as _dt
@@ -412,7 +424,7 @@ def home(store, user):
     if not st.session_state.get("current_run"):
         # Coming back to the site: show the latest run for the saved setting (its own track),
         # or the latest run anywhere if that place hasn't been searched yet.
-        latest = store.list_runs(slug, location_of(user.get("zip")))[:1] or store.list_runs(slug)[:1]
+        latest = store.list_runs(slug, location_of(user.get("zip")))[:1]
         if latest:
             st.session_state["current_run"] = latest[0]["id"]
     run_id = st.session_state.get("current_run")
@@ -424,7 +436,7 @@ def home(store, user):
     if meta:
         # Results showing: one slim line, so the report starts near the top of the page.
         loc = location_of(meta.get("zip"))
-        days = meta.get("days") or user["days"]
+        days = user["days"]  # always the saved setting, so a new day count takes effect on the next run
         bar = st.container(horizontal=True, vertical_alignment="center", key="results_bar")
         phone = _is_phone()
         bar.markdown("**{}**".format(user["display_name"]) if phone
@@ -440,8 +452,7 @@ def home(store, user):
         bar.markdown("{}d".format(days) if phone else "{} days".format(days))
         if bar.button("▶️" if phone else "▶️ Run again", type="primary",
                       help="Search {} again".format(location_label(loc))):
-            count = meta.get("theatre_count") or user["theatre_count"]
-            if run_search(store, user, meta.get("zip"), count, days):
+            if run_search(store, user, meta.get("zip"), user["theatre_count"], days):
                 st.rerun()
             return
         render_run(store, user, run_id, key="home", show_shot=False, toolbar=bar)
@@ -509,6 +520,9 @@ def run_search(store, user, zip_code, count, days):
             png = snapshot.render(user["display_name"], meta, results["movies"], st.context.timezone)
             run_id = store.save_run(user["slug"], meta, results["movies"], png)
             st.session_state["current_run"] = run_id
+            n = _refresh_tracker_dates(store, results["movies"])
+            if n:
+                st.write("📋 Added new show dates to {} movie{} on the shared list".format(n, "" if n == 1 else "s"))
             status.update(label="Found {} movies".format(len(results["movies"])),
                           state="complete", expanded=False)
             ok = True
@@ -819,6 +833,7 @@ def settings(store, user):
     c1, c2 = st.columns(2)
     if c1.button("💾 Save My Defaults", type="primary", width="stretch", disabled=not valid):
         store.save_prefs(user["slug"], z or None, st.session_state["set_count"], st.session_state["set_days"])
+        st.session_state.pop("current_run", None)  # Home now follows the newly saved setting
         st.toast("Defaults saved", icon="✅")
         st.rerun()
     c2.button("↩️ Restore My Defaults", width="stretch", on_click=_load_saved, args=(user,))

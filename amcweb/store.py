@@ -136,6 +136,12 @@ class SupabaseStore:
     def delete_movie(self, movie_id):
         self.db.table("movies").delete().eq("id", movie_id).execute()
 
+    def add_dates(self, movie_id, dates):
+        """Add show dates to a tracker row (keeps the ones it already has)."""
+        self.db.table("movie_dates").upsert(
+            [{"movie_id": movie_id, "show_date": str(d)} for d in dates],
+            on_conflict="movie_id,show_date", ignore_duplicates=True).execute()
+
     def restore_movie(self, snap):
         """Put back a row removed from the tracker (Undo). Merges if it was re-added meanwhile."""
         row = {k: snap.get(k) for k in ("amc_movie_id", "title", "users", "notes", "movie_url", *ROW_FIELDS)}
@@ -392,6 +398,14 @@ class LocalStore:
                         continue
                 keep.append(m)
             data["movies"] = keep
+            self._write(data)
+
+    def add_dates(self, movie_id, dates):
+        with self._lock:
+            data = self._read()
+            for m in data["movies"]:
+                if m["id"] == movie_id:
+                    m["dates"] = sorted({*map(str, m["dates"]), *map(str, dates)})
             self._write(data)
 
     def delete_movie(self, movie_id):
