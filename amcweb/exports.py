@@ -10,9 +10,9 @@ from openpyxl import Workbook
 from openpyxl.drawing.image import Image as XLImage
 from openpyxl.styles import Alignment, Font, PatternFill
 
-from .datefmt import compact, month_label, to_date
+from .datefmt import compact, length_label, month_label, to_date
 
-TRACKER_HEADERS = ["DATE", "MOVIE", "USER", "A-List Available", "Jonathan Purchased",
+TRACKER_HEADERS = ["DATE", "MOVIE", "LENGTH", "USER", "A-List Available", "Jonathan Purchased",
                    "NEEDS REFUND", "NEEDS ALTERNATIVE", "NOTES"]
 _HDR_FILL = PatternFill("solid", fgColor="1E1E32")
 _MONTH_FILL = PatternFill("solid", fgColor="DDF7F1")
@@ -53,7 +53,8 @@ def sort_tracker(movies):
 
 
 def _tracker_row(m, header):
-    return [compact(m["dates"], header) if m["dates"] else "", m["title"], ", ".join(m["users"]),
+    return [compact(m["dates"], header) if m["dates"] else "", m["title"], length_label(m.get("runtime")),
+            ", ".join(m["users"]),
             m.get("alist_available") or "", m.get("jonathan_purchased") or "", _yn(m["needs_refund"]),
             _yn(m["needs_alternative"]), m.get("notes") or ""]
 
@@ -80,7 +81,7 @@ def tracker_xlsx(movies, today=None) -> bytes:
         for m in group:
             ws.append(_tracker_row(m, key))
         ws.append([])  # spacer between months
-    for col, w in zip("ABCDEFGH", (18, 38, 22, 16, 18, 15, 19, 40)):
+    for col, w in zip("ABCDEFGHI", (18, 38, 9, 22, 16, 18, 15, 19, 40)):
         ws.column_dimensions[col].width = w
     ws.freeze_panes = "A2"
 

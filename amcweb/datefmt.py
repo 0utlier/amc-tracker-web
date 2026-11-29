@@ -113,5 +113,14 @@ def parse(text: str, header: tuple[int, int]) -> list[date]:
     return sorted(out)
 
 
+def length_label(minutes) -> str:
+    """112 -> '1:52', 45 -> '0:45', None -> ''."""
+    try:
+        minutes = int(minutes)
+    except (TypeError, ValueError):
+        return ""
+    return "{}:{:02d}".format(minutes // 60, minutes % 60) if minutes > 0 else ""
+
+
 def month_label(y: int, m: int) -> str:
     return "{} {}".format(calendar.month_name[m], y)

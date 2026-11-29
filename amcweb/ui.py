@@ -11,7 +11,7 @@ import streamlit as st
 from . import amc, exports, report, snapshot
 from .store import location_label, location_of
 from .config import secret, truthy
-from .datefmt import compact, month_label, parse, to_date
+from .datefmt import compact, length_label, month_label, parse, to_date
 
 SECTIONS = ["Home", "Tracker", "Settings", "History"]
 DEFAULT_SLUGS = ["amc-river-east-21", "amc-roosevelt-collection-16",
@@ -324,6 +324,21 @@ def _user_colors(store):
     return _user_colors_cached(store.kind, names)
 
 
+def _fill_lengths(store, movies):
+    """Movies on the list without a length get it from saved runs (once; then it's stored)."""
+    missing = [m for m in movies if not m.get("runtime") and m.get("amc_movie_id")]
+    if not missing:
+        return
+    try:
+        found = store.runtimes([m["amc_movie_id"] for m in missing])
+        for m in missing:
+            if found.get(m["amc_movie_id"]):
+                m["runtime"] = found[m["amc_movie_id"]]
+                store.update_movie(m["id"], {"runtime": m["runtime"]})
+    except Exception:
+        pass  # before update_7.sql is run there's nowhere to store it; the column just stays blank
+
+
 def _refresh_tracker_dates(store, run_movies):
     """Movies already on the shared list get any new show dates this run found."""
     found = {m.get("amc_movie_id"): {to_date(d) for d in m["dates"]} for m in run_movies}
@@ -629,6 +644,7 @@ def _card_changed(store, movie_id, field, wkey):
 def tracker(store, user):
     st.title("📋 Shared tracker")
     movies = exports.sort_tracker(store.list_tracker())
+    _fill_lengths(store, movies)
 
     bar = st.container(horizontal=True, vertical_alignment="center")
     view = bar.segmented_control("View", ["Table", "Cards"], key="trk_view",
@@ -795,6 +811,7 @@ def _month_table(store, header, group, ver):
     df = pd.DataFrame([{
         "DATE": _date_link(m, header),
         "MOVIE": "{}#{}".format(m.get("movie_url") or "https://www.amctheatres.com/movies", m["title"]),
+        "LENGTH": length_label(m.get("runtime")),
         "USER": ", ".join(m["users"]),
         **{col: (m.get(field) or BLANK) for col, (field, _) in CHOICE_COLS.items()},
         **{col: bool(m[field]) for col, field in BOOL_COLS.items()},
@@ -805,7 +822,8 @@ def _month_table(store, header, group, ver):
     parse_headers = [header if header != exports.ARCHIVE or not m["dates"]
                      else (m["dates"][0].year, m["dates"][0].month) for m in group]
     st.data_editor(
-        df, key=ed_key, hide_index=True, width="stretch", num_rows="fixed", disabled=["DATE", "MOVIE"],
+        df, key=ed_key, hide_index=True, width="stretch", num_rows="fixed",
+        disabled=["DATE", "MOVIE", "LENGTH"],
         height=36 * (len(df) + 1) + 4,
         on_change=_tracker_changed, args=(store, ed_key, [m["id"] for m in group], parse_headers),
         column_config={
@@ -813,6 +831,7 @@ def _month_table(store, header, group, ver):
                                                 help="Click to see every showtime"),
             "MOVIE": st.column_config.LinkColumn("MOVIE", width=190, display_text=r"#(.*)$",
                                                  help="Opens the movie on AMC"),
+            "LENGTH": st.column_config.TextColumn("LENGTH", width=80, help="Hours:minutes"),
             "USER": st.column_config.TextColumn("USER", width=110),
             **{c: st.column_config.SelectboxColumn(c, options=[*opts, BLANK], required=True, width=150,
                                                    help="Pick one, or the empty choice to leave it blank")
@@ -831,7 +850,9 @@ def _movie_card(store, header, m, ver):
             if st.button("📅 {}".format(compact(m["dates"], header)), key="trk_c_{}_dates_{}".format(m["id"], ver),
                          type="tertiary", help="See every showtime"):
                 _showtimes_dialog(store, m)
-        st.markdown('<div class="muted">👤 {}</div>'.format(", ".join(m["users"]) or "—"),
+        st.markdown('<div class="muted">{}👤 {}</div>'.format(
+            "⏱ {} &nbsp;·&nbsp; ".format(length_label(m.get("runtime"))) if m.get("runtime") else "",
+            ", ".join(m["users"]) or "—"),
                     unsafe_allow_html=True)
         for label, (field, opts) in CHOICE_COLS.items():
             wkey = "trk_c_{}_{}_{}".format(m["id"], field, ver)

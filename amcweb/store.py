@@ -39,7 +39,7 @@ BOOL_FIELDS = ("needs_refund", "needs_alternative")
 # Pick-one columns: value is one of the options, or "" for blank
 CHOICE_FIELDS = {"alist_available": ("YES", "NO"), "jonathan_purchased": ("NEEDS Purchase", "x")}
 ROW_FIELDS = (*CHOICE_FIELDS, *BOOL_FIELDS)
-EDITABLE = {"title", "users", "notes", *ROW_FIELDS}
+EDITABLE = {"title", "users", "notes", "runtime", *ROW_FIELDS}
 
 
 def normalize_row(r):
@@ -263,6 +263,17 @@ class SupabaseStore:
         runs = (self.db.table("runs").select("*").eq("user_id", user["id"])
                 .order("run_at", desc=True).execute().data)
         return runs if loc is None else [r for r in runs if _same_place(r, loc)][:KEEP_RUNS]
+
+    def runtimes(self, amc_movie_ids):
+        """{amc_movie_id: minutes} from saved runs, for movies that don't have a length yet."""
+        out = {}
+        ids = [i for i in amc_movie_ids if i]
+        for k in range(0, len(ids), 150):
+            rows = (self.db.table("run_results").select("amc_movie_id, runtime")
+                    .in_("amc_movie_id", ids[k:k + 150]).not_.is_("runtime", "null").execute().data)
+            for r in rows:
+                out.setdefault(r["amc_movie_id"], r["runtime"])
+        return out
 
     def showtimes(self, amc_movie_id):
         """Saved showtimes for one movie from everyone's kept runs: [{run_at, meta_theatres, theatres}]."""
@@ -488,6 +499,11 @@ class LocalStore:
         runs = sorted((r for r in self._read()["runs"] if r["user_id"] == user["id"]),
                       key=lambda r: r["run_at"], reverse=True)
         return runs if loc is None else [r for r in runs if _same_place(r, loc)][:KEEP_RUNS]
+
+    def runtimes(self, amc_movie_ids):
+        want = set(amc_movie_ids)
+        return {r["amc_movie_id"]: r["runtime"] for r in self._read()["run_results"]
+                if r.get("amc_movie_id") in want and r.get("runtime")}
 
     def showtimes(self, amc_movie_id):
         data = self._read()
