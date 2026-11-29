@@ -264,6 +264,14 @@ class SupabaseStore:
                 .order("run_at", desc=True).execute().data)
         return runs if loc is None else [r for r in runs if _same_place(r, loc)][:KEEP_RUNS]
 
+    def showtimes(self, amc_movie_id):
+        """Saved showtimes for one movie from everyone's kept runs: [{run_at, meta_theatres, theatres}]."""
+        rows = (self.db.table("run_results").select("theatres, runs(run_at, theatres)")
+                .eq("amc_movie_id", amc_movie_id).execute().data)
+        return [{"run_at": (r.get("runs") or {}).get("run_at", ""),
+                 "meta_theatres": (r.get("runs") or {}).get("theatres") or [],
+                 "theatres": r.get("theatres") or {}} for r in rows]
+
     def get_run(self, run_id):
         meta = self.db.table("runs").select("*").eq("id", run_id).limit(1).execute().data
         if not meta:
@@ -480,6 +488,13 @@ class LocalStore:
         runs = sorted((r for r in self._read()["runs"] if r["user_id"] == user["id"]),
                       key=lambda r: r["run_at"], reverse=True)
         return runs if loc is None else [r for r in runs if _same_place(r, loc)][:KEEP_RUNS]
+
+    def showtimes(self, amc_movie_id):
+        data = self._read()
+        runs = {r["id"]: r for r in data["runs"]}
+        return [{"run_at": runs[r["run_id"]]["run_at"], "meta_theatres": runs[r["run_id"]].get("theatres") or [],
+                 "theatres": r.get("theatres") or {}}
+                for r in data["run_results"] if r.get("amc_movie_id") == amc_movie_id and r["run_id"] in runs]
 
     def get_run(self, run_id):
         data = self._read()

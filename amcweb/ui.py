@@ -650,10 +650,16 @@ def tracker(store, user):
             row.button("↩️ Undo", key="trk_undo_btn", type="primary", on_click=_undo_remove, args=(store,))
             row.caption("Removed “{}”".format(undo["title"]))
         return
-    st.caption("Edits save automatically. In DATE, type days like 1-5, 7 & 9 "
-               "(add a month for others: 28-31, Jan 1-3).")
+    st.caption("Edits save automatically. Click a movie's dates to see every showtime.")
 
     ver = st.session_state.get("trk_ver", 0)
+    click = _date_click(key="trk_date_click", on_open_change=lambda: None)
+    if click and click.open:
+        mid = int(click.open.split(":")[0])
+        hit = next((m for m in movies if m["id"] == mid), None)
+        if hit:
+            _showtimes_dialog(store, hit)
+
     for label, key, group in exports.tracker_groups(movies, today):
         archived = key == exports.ARCHIVE
         if archived:
@@ -668,6 +674,23 @@ def tracker(store, user):
                 _movie_card(store, key, m, ver)
 
     undo = st.session_state.get("trk_undo")
+    with st.expander("✏️ Edit a movie's dates"):
+        opts = {m["id"]: m["title"] for m in movies}
+        eid = st.selectbox("Movie", list(opts), format_func=opts.get, key="trk_edit_pick")
+        em = next(m for m in movies if m["id"] == eid)
+        etext = st.text_input("Dates", value=compact(em["dates"], exports.ARCHIVE),
+                              key="trk_edit_text_{}_{}".format(eid, ver),
+                              help="Like: Nov 16-19, 26-30, Dec 1-3  (or 16-19 & 21 for this month)")
+        if st.button("Save dates", key="trk_edit_save"):
+            first = em["dates"][0] if em["dates"] else _today()
+            try:
+                store.update_movie(eid, {"dates": parse(etext, (first.year, first.month))})
+                st.session_state["trk_ver"] = ver + 1
+                st.toast(_blip(em["title"], "Dates updated"), icon="✅")
+                st.rerun()
+            except ValueError as e:
+                st.error("Couldn't read those dates: {}".format(e))
+
     with st.expander("🗑️ Remove a movie from the tracker", expanded=bool(undo)):
         options = {m["id"]: "{} ({})".format(m["title"], compact(m["dates"])) for m in movies}
         mid = st.selectbox("Movie", list(options), format_func=options.get, key="trk_del_pick")
@@ -715,9 +738,62 @@ def _confirm_remove(store, user, target, others):
         st.rerun()
 
 
+# The tracker's DATE cells are drawn as links; this catches their click and opens the
+# showtimes pop-up on this page instead of a new browser tab.
+_DATE_CLICK_JS = """
+export default function (component) {
+  const { setTriggerValue } = component;
+  window.__amcDateSend = setTriggerValue;
+  if (window.__amcOpenPatched) return;
+  window.__amcOpenPatched = true;
+  const realOpen = window.open;
+  window.open = function (url) {
+    const m = String(url || '').match(/#amc-showtimes=(\\d+)#/);
+    if (m && window.__amcDateSend) { window.__amcDateSend('open', m[1] + ':' + Date.now()); return null; }
+    return realOpen.apply(window, arguments);
+  };
+}
+"""
+_date_click = st.components.v2.component("amc_tracker_date_click", js=_DATE_CLICK_JS, isolate_styles=False)
+
+
+def _merged_showtimes(store, movie):
+    """Showtimes for a tracked movie from all saved runs (newest run wins), limited to its list dates."""
+    keep = {str(d) for d in movie["dates"]}
+    merged, info = {}, {}
+    for r in sorted(store.showtimes(movie["amc_movie_id"]), key=lambda r: str(r["run_at"]), reverse=True):
+        for t in r["meta_theatres"]:
+            info.setdefault(str(t["id"]), t)
+        for tid, th in r["theatres"].items():
+            for d, shows in (th.get("dates") or {}).items():
+                if d in keep:
+                    merged.setdefault(tid, {"name": th["name"], "dates": {}})["dates"].setdefault(d, shows)
+    return merged, info
+
+
+@st.dialog("🎟️ Showtimes", width="large")
+def _showtimes_dialog(store, movie):
+    title = movie["title"]
+    st.markdown("### [{}]({})".format(title, movie["movie_url"]) if movie.get("movie_url") else "### " + title)
+    st.caption("{} · {}".format(compact(movie["dates"], exports.ARCHIVE) or "no dates",
+                                ", ".join(movie["users"]) or "nobody yet"))
+    merged, info = _merged_showtimes(store, movie)
+    covered = {d for th in merged.values() for d in th["dates"]}
+    other = [d for d in movie["dates"] if str(d) not in covered]
+    if not merged:
+        st.info("No saved showtimes for these dates yet. They come from searches, so they'll appear "
+                "after someone's run includes this movie.")
+    st.html(report.showtimes_panel(merged, info, other))
+
+
+def _date_link(m, header):
+    text = compact(m["dates"], header) if m["dates"] else ""
+    return "https://www.amctheatres.com/#amc-showtimes={}#{}".format(m["id"], text) if text else None
+
+
 def _month_table(store, header, group, ver):
     df = pd.DataFrame([{
-        "DATE": compact(m["dates"], header) if m["dates"] else "",
+        "DATE": _date_link(m, header),
         "MOVIE": "{}#{}".format(m.get("movie_url") or "https://www.amctheatres.com/movies", m["title"]),
         "USER": ", ".join(m["users"]),
         **{col: (m.get(field) or BLANK) for col, (field, _) in CHOICE_COLS.items()},
@@ -729,11 +805,12 @@ def _month_table(store, header, group, ver):
     parse_headers = [header if header != exports.ARCHIVE or not m["dates"]
                      else (m["dates"][0].year, m["dates"][0].month) for m in group]
     st.data_editor(
-        df, key=ed_key, hide_index=True, width="stretch", num_rows="fixed", disabled=["MOVIE"],
+        df, key=ed_key, hide_index=True, width="stretch", num_rows="fixed", disabled=["DATE", "MOVIE"],
         height=36 * (len(df) + 1) + 4,
         on_change=_tracker_changed, args=(store, ed_key, [m["id"] for m in group], parse_headers),
         column_config={
-            "DATE": st.column_config.TextColumn("DATE", width=140),
+            "DATE": st.column_config.LinkColumn("DATE", width=140, display_text=r"#amc-showtimes=\d+#(.*)$",
+                                                help="Click to see every showtime"),
             "MOVIE": st.column_config.LinkColumn("MOVIE", width=190, display_text=r"#(.*)$",
                                                  help="Opens the movie on AMC"),
             "USER": st.column_config.TextColumn("USER", width=110),
@@ -750,8 +827,12 @@ def _movie_card(store, header, m, ver):
     with st.container(border=True):
         title = "[{}]({})".format(m["title"], m["movie_url"]) if m.get("movie_url") else m["title"]
         st.markdown("**{}**".format(title))
-        st.markdown('<div class="muted">📅 {} &nbsp;·&nbsp; 👤 {}</div>'.format(
-            compact(m["dates"], header) or "—", ", ".join(m["users"]) or "—"), unsafe_allow_html=True)
+        if m["dates"]:
+            if st.button("📅 {}".format(compact(m["dates"], header)), key="trk_c_{}_dates_{}".format(m["id"], ver),
+                         type="tertiary", help="See every showtime"):
+                _showtimes_dialog(store, m)
+        st.markdown('<div class="muted">👤 {}</div>'.format(", ".join(m["users"]) or "—"),
+                    unsafe_allow_html=True)
         for label, (field, opts) in CHOICE_COLS.items():
             wkey = "trk_c_{}_{}_{}".format(m["id"], field, ver)
             st.segmented_control(label, opts, default=m.get(field) or None, key=wkey,

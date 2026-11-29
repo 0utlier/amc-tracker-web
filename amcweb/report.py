@@ -92,6 +92,7 @@ CSS = """
 .amcr-overlay.open{display:flex}
 .amcr .modal{background:#1e1e32;border:1px solid rgba(255,255,255,.12);border-radius:16px;padding:24px;
   max-width:500px;width:100%;max-height:80vh;overflow-y:auto;position:relative}
+.amcr .modal.st-panel{max-width:none;max-height:none;border:none;background:none;padding:0;overflow:visible}
 .amcr .modal-close{position:absolute;top:12px;right:14px;background:none;border:none;color:var(--muted);
   font-size:1.4rem;cursor:pointer;padding:4px 8px}
 .amcr .modal-close:hover{color:var(--text)}
@@ -234,6 +235,37 @@ def poster_thumb(url: str) -> str:
     return url
 
 
+def _theatre_sections(theatres, theatre_info, show_times):
+    """Per theatre: coloured name, then a chip per date (date links to that day's AMC
+    showtimes page; times, when shown, link to tickets)."""
+    sections = []
+    for tid, th in sorted(theatres.items(), key=lambda x: x[1]["name"]):
+        info = theatre_info.get(tid, {})
+        color = info.get("color", "#888")
+        miles = info.get("miles")
+        dist = " · {:.1f} mi".format(miles) if miles is not None else ""
+        chips = []
+        for d, shows in sorted(th["dates"].items()):
+            has_imax = any("IMAX" in (s.get("formats") or []) for s in shows)
+            times = ", ".join(
+                '<a href="{}" target="_blank" rel="noopener">{}</a>'.format(_e(s["url"]), _e(s["time"]))
+                if s.get("url") else _e(s["time"]) for s in shows)
+            label = _fmt_date(d)
+            if info.get("url"):
+                label = '<a class="dlink" href="{}/showtimes?date={}" target="_blank" rel="noopener">{}</a>'.format(
+                    _e(info["url"]), _e(str(d)[:10]), label)
+            chips.append('<div class="date-chip"><div class="d">{}{}</div>{}</div>'.format(
+                label, " " + _badge("IMAX") if has_imax else "",
+                '<div class="t">{}</div>'.format(times) if show_times else ""))
+        sections.append(
+            '<div class="modal-theatre"><div class="modal-theatre-label" style="color:{c}">'
+            '<span class="modal-tdot" style="background:{c}"></span>{n}{d}</div>'
+            '<div class="date-chips">{chips}</div></div>'.format(c=color, n=_e(th["name"]), d=dist,
+                                                                  chips="".join(chips)))
+
+    return sections
+
+
 def _card_and_modal(prefix, m, theatre_info, is_new, show_times=False, interactive=False):
     sid = "{}-{}".format(prefix, m.get("amc_movie_id") or abs(hash(m["title"])))
     title = _e(m["title"])
@@ -265,30 +297,7 @@ def _card_and_modal(prefix, m, theatre_info, is_new, show_times=False, interacti
     tc = len(theatres)
     first = to_date(m["dates"][0]).strftime("%Y-%m-%d") if m.get("dates") else ""
 
-    sections = []
-    for tid, th in sorted(theatres.items(), key=lambda x: x[1]["name"]):
-        info = theatre_info.get(tid, {})
-        color = info.get("color", "#888")
-        miles = info.get("miles")
-        dist = " · {:.1f} mi".format(miles) if miles is not None else ""
-        chips = []
-        for d, shows in sorted(th["dates"].items()):
-            has_imax = any("IMAX" in (s.get("formats") or []) for s in shows)
-            times = ", ".join(
-                '<a href="{}" target="_blank" rel="noopener">{}</a>'.format(_e(s["url"]), _e(s["time"]))
-                if s.get("url") else _e(s["time"]) for s in shows)
-            label = _fmt_date(d)
-            if info.get("url"):
-                label = '<a class="dlink" href="{}/showtimes?date={}" target="_blank" rel="noopener">{}</a>'.format(
-                    _e(info["url"]), _e(str(d)[:10]), label)
-            chips.append('<div class="date-chip"><div class="d">{}{}</div>{}</div>'.format(
-                label, " " + _badge("IMAX") if has_imax else "",
-                '<div class="t">{}</div>'.format(times) if show_times else ""))
-        sections.append(
-            '<div class="modal-theatre"><div class="modal-theatre-label" style="color:{c}">'
-            '<span class="modal-tdot" style="background:{c}"></span>{n}{d}</div>'
-            '<div class="date-chips">{chips}</div></div>'.format(c=color, n=_e(th["name"]), d=dist,
-                                                                  chips="".join(chips)))
+    sections = _theatre_sections(theatres, theatre_info, show_times)
 
     modal = (
         '<div class="amcr-overlay" id="{sid}"><div class="modal">'
@@ -481,3 +490,15 @@ def render_frame_page(user_name, meta, movies, when_text=None, show_times=False)
         "<body style='margin:0;background:#0d0d12;padding:18px 8px 40px'>"
         "<div>{}</div>{}{}</body></html>"
     ).format(frag, JS, FRAME_JS)
+
+
+def showtimes_panel(theatres, theatre_info, other_dates=()) -> str:
+    """The pop-up content for a movie on the shared list: every theatre, date and time."""
+    secs = _theatre_sections(theatres, theatre_info, show_times=True)
+    if other_dates:
+        chips = "".join('<div class="date-chip"><div class="d">{}</div></div>'.format(_fmt_date(d))
+                        for d in sorted(other_dates))
+        secs.append('<div class="modal-theatre"><div class="modal-theatre-label" style="color:var(--muted)">'
+                    'Other dates on the list (no saved showtimes)</div><div class="date-chips">{}</div></div>'
+                    .format(chips))
+    return CSS + ('<div class="amcr"><div class="modal st-panel">{}</div></div>'.format("".join(secs)))
