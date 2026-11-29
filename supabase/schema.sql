@@ -10,6 +10,7 @@ create table if not exists users (
     zip           text,
     theatre_count int  not null default 5 check (theatre_count between 1 and 12),
     days          int  not null default 90 check (days between 1 and 120),
+    show_times    boolean not null default false,     -- show showtimes in the report's date pop-up
     created_at    timestamptz not null default now(),
     constraint slug_format check (slug ~ '^[a-z0-9_-]+$')
 );
@@ -24,8 +25,8 @@ create table if not exists movies (
     amc_movie_id       bigint unique,             -- AMC's id; this is what prevents duplicates
     title              text not null,
     users              text[] not null default '{}',
-    alist_available    boolean not null default false,
-    jonathan_purchased boolean not null default false,
+    alist_available    text not null default '',     -- YES / NO / blank
+    jonathan_purchased text not null default '',     -- NEEDS Purchase / x / blank
     needs_refund       boolean not null default false,
     needs_alternative  boolean not null default false,
     notes              text not null default '',
@@ -33,6 +34,27 @@ create table if not exists movies (
     created_at         timestamptz not null default now(),
     updated_at         timestamptz not null default now()
 );
+
+-- update 5: older databases had checkboxes for these two; convert them
+do $$
+begin
+    -- A-List Available: YES / NO / blank   (a ticked box becomes YES)
+    if (select data_type from information_schema.columns
+        where table_name = 'movies' and column_name = 'alist_available') = 'boolean' then
+        alter table movies alter column alist_available drop default;
+        alter table movies alter column alist_available type text
+            using case when alist_available then 'YES' else '' end;
+        alter table movies alter column alist_available set default '';
+    end if;
+    -- Jonathan Purchased: NEEDS Purchase / x / blank   (a ticked box becomes x)
+    if (select data_type from information_schema.columns
+        where table_name = 'movies' and column_name = 'jonathan_purchased') = 'boolean' then
+        alter table movies alter column jonathan_purchased drop default;
+        alter table movies alter column jonathan_purchased type text
+            using case when jonathan_purchased then 'x' else '' end;
+        alter table movies alter column jonathan_purchased set default '';
+    end if;
+end $$;
 
 create table if not exists movie_dates (
     movie_id  bigint not null references movies(id) on delete cascade,
@@ -42,26 +64,21 @@ create table if not exists movie_dates (
 
 -- Atomic add-or-merge. Two people adding the same movie at the same moment
 -- still end up with one row: the unique amc_movie_id + ON CONFLICT handles it.
+drop function if exists add_movie_to_tracker(bigint, text, text, date[], boolean, int, text);
 create or replace function add_movie_to_tracker(
     p_amc_movie_id  bigint,
     p_title         text,
     p_user          text,
     p_dates         date[],
-    p_is_imax       boolean,
-    p_theatre_count int,
+    p_note          text,      -- automatic note, e.g. 'IMAX; ONLY NewCity' (built by the website)
     p_movie_url     text
 ) returns bigint
 language plpgsql as $$
 declare
-    v_id   bigint;
-    v_note text;
+    v_id bigint;
 begin
-    v_note := concat_ws('; ',
-        case when p_is_imax then 'IMAX' end,
-        case when p_theatre_count = 1 then 'Only one theater' end);
-
     insert into movies (amc_movie_id, title, users, notes, movie_url)
-    values (p_amc_movie_id, p_title, array[p_user], v_note, p_movie_url)
+    values (p_amc_movie_id, p_title, array[p_user], coalesce(p_note, ''), p_movie_url)
     on conflict (amc_movie_id) do update
         set users = case
                         when p_user = any (movies.users) then movies.users
@@ -110,6 +127,26 @@ create table if not exists run_results (
 );
 create index if not exists run_results_run on run_results (run_id);
 
+alter table users add column if not exists show_times boolean not null default false;  -- update 3
+alter table movies add column if not exists runtime int;  -- update 7: movie length in minutes
+
+-- Card details for the HTML-style report (added in update 2)
+alter table run_results add column if not exists poster  text;
+alter table run_results add column if not exists rating  text;
+alter table run_results add column if not exists runtime int;
+alter table run_results add column if not exists genre   text;
+alter table run_results add column if not exists is_new  boolean not null default false;
+
+-- Which movies each person has already seen, so runs can flag NEW ones
+-- (the web version of the Mac script's amc_seen.json).
+create table if not exists seen_movies (
+    user_id      bigint not null references users(id) on delete cascade,
+    amc_movie_id bigint not null,
+    title        text,
+    first_seen   timestamptz not null default now(),
+    primary key (user_id, amc_movie_id)
+);
+
 -- ── Lock the tables down ────────────────────────────────────────────────────
 -- The website talks to Supabase with the secret service_role key from the
 -- server, which bypasses RLS. Turning RLS on with no policies means the public
@@ -119,6 +156,11 @@ alter table movies      enable row level security;
 alter table movie_dates enable row level security;
 alter table runs        enable row level security;
 alter table run_results enable row level security;
+-- Each place searched (a ZIP, or the default theaters) keeps its own NEW-movie memory.
+alter table seen_movies add column if not exists location text not null default 'default';
+alter table seen_movies drop constraint if exists seen_movies_pkey;
+alter table seen_movies add primary key (user_id, location, amc_movie_id);
+alter table seen_movies enable row level security;
 
 -- ── Screenshot storage bucket (private) ─────────────────────────────────────
 insert into storage.buckets (id, name, public)
