@@ -122,5 +122,18 @@ def length_label(minutes) -> str:
     return "{}:{:02d}".format(minutes // 60, minutes % 60) if minutes > 0 else ""
 
 
+def friday_weeks(y: int, m: int) -> str:
+    """A-List weeks (Friday to Thursday) touching a month, e.g. Dec 2026 ->
+    '27-3, 4-10, 11-17, 18-24, 25-31' (the first and last weeks spill into the next months)."""
+    first = date(y, m, 1)
+    last = date(y + (m == 12), m % 12 + 1, 1) - timedelta(days=1)
+    start = first - timedelta(days=(first.weekday() - 4) % 7)  # the Friday on or before the 1st
+    weeks = []
+    while start <= last:
+        weeks.append("{}-{}".format(start.day, (start + timedelta(days=6)).day))
+        start += timedelta(days=7)
+    return ", ".join(weeks)
+
+
 def month_label(y: int, m: int) -> str:
     return "{} {}".format(calendar.month_name[m], y)

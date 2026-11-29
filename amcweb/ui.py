@@ -11,7 +11,7 @@ import streamlit as st
 from . import amc, exports, report, snapshot
 from .store import location_label, location_of
 from .config import secret, truthy
-from .datefmt import compact, length_label, month_label, parse, to_date
+from .datefmt import compact, friday_weeks, length_label, month_label, parse, to_date
 
 SECTIONS = ["Home", "Tracker", "Settings", "History"]
 DEFAULT_SLUGS = ["amc-river-east-21", "amc-roosevelt-collection-16",
@@ -50,6 +50,7 @@ CSS = """
 .month-h { font-size: .8rem; font-weight: 700; letter-spacing: .1em; text-transform: uppercase;
   color: #00d4a8; margin: 1.6rem 0 .4rem; border-bottom: 1px solid rgba(255,255,255,.08);
   padding-bottom: .3rem; }
+.month-h .weeks { color: #a9a9b2; }  /* same grey as the table's column titles */
 .month-h.archived { color: #c5c5d4; margin-top: 2.6rem; }
 .muted { color: #c5c5d4; font-size: .85rem; }
 .pill { display: inline-block; font-size: .68rem; font-weight: 700; padding: 1px 7px;
@@ -682,7 +683,8 @@ def tracker(store, user):
             st.markdown('<div class="month-h archived">🗄️ Archived · {} movie{} whose last date has passed</div>'
                         .format(len(group), "" if len(group) == 1 else "s"), unsafe_allow_html=True)
         else:
-            st.markdown('<div class="month-h">{}</div>'.format(label), unsafe_allow_html=True)
+            weeks = ' <span class="weeks">({})</span>'.format(friday_weeks(*key)) if key[0] != 9999 else ""
+            st.markdown('<div class="month-h">{}{}</div>'.format(label, weeks), unsafe_allow_html=True)
         if view == "Table":
             _month_table(store, key, group, ver)
         else:
