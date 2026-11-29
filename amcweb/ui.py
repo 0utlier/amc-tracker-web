@@ -791,8 +791,9 @@ def _merged_showtimes(store, movie):
 def _showtimes_dialog(store, movie):
     title = movie["title"]
     st.markdown("### [{}]({})".format(title, movie["movie_url"]) if movie.get("movie_url") else "### " + title)
-    st.caption("{} · {}".format(compact(movie["dates"], exports.ARCHIVE) or "no dates",
-                                ", ".join(movie["users"]) or "nobody yet"))
+    st.caption(" · ".join(x for x in (compact(movie["dates"], exports.ARCHIVE) or "no dates",
+                                      ", ".join(movie["users"]) or "nobody yet",
+                                      length_label(movie.get("runtime"))) if x))
     merged, info = _merged_showtimes(store, movie)
     covered = {d for th in merged.values() for d in th["dates"]}
     other = [d for d in movie["dates"] if str(d) not in covered]
