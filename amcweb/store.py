@@ -264,6 +264,18 @@ class SupabaseStore:
                 .order("run_at", desc=True).execute().data)
         return runs if loc is None else [r for r in runs if _same_place(r, loc)][:KEEP_RUNS]
 
+    def movie_theatres(self, amc_movie_ids):
+        """{amc_movie_id: {theatre_id: name}} — where each movie showed in everyone's saved runs."""
+        out = {}
+        ids = [i for i in amc_movie_ids if i]
+        for k in range(0, len(ids), 100):
+            rows = (self.db.table("run_results").select("amc_movie_id, theatres")
+                    .in_("amc_movie_id", ids[k:k + 100]).execute().data)
+            for r in rows:
+                for tid, th in (r.get("theatres") or {}).items():
+                    out.setdefault(r["amc_movie_id"], {})[str(tid)] = th.get("name", str(tid))
+        return out
+
     def runtimes(self, amc_movie_ids):
         """{amc_movie_id: minutes} from saved runs, for movies that don't have a length yet."""
         out = {}
@@ -499,6 +511,14 @@ class LocalStore:
         runs = sorted((r for r in self._read()["runs"] if r["user_id"] == user["id"]),
                       key=lambda r: r["run_at"], reverse=True)
         return runs if loc is None else [r for r in runs if _same_place(r, loc)][:KEEP_RUNS]
+
+    def movie_theatres(self, amc_movie_ids):
+        want, out = set(amc_movie_ids), {}
+        for r in self._read()["run_results"]:
+            if r.get("amc_movie_id") in want:
+                for tid, th in (r.get("theatres") or {}).items():
+                    out.setdefault(r["amc_movie_id"], {})[str(tid)] = th.get("name", str(tid))
+        return out
 
     def runtimes(self, amc_movie_ids):
         want = set(amc_movie_ids)

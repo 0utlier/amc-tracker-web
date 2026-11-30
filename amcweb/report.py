@@ -11,7 +11,7 @@ import html
 import re
 from datetime import datetime
 
-from .datefmt import to_date
+from .datefmt import length_label, to_date
 
 FMT_LABEL = {"IMAX": "IMAX", "Dolby": "DOLBY CINEMA", "ScreenX": "ScreenX", "4DX": "4DX",
              "PLF": "PLF", "Laser": "LASER", "Prime": "PRIME", "Dine-In": "DINE-IN", "70mm": "70MM"}
@@ -273,7 +273,7 @@ def _card_and_modal(prefix, m, theatre_info, is_new, show_times=False, interacti
     theatres = m.get("theatres") or {}
     meta_parts = []
     if m.get("runtime"):
-        meta_parts.append("{} min".format(m["runtime"]))
+        meta_parts.append(length_label(m["runtime"]))
     if m.get("rating"):
         meta_parts.append(_e(m["rating"]))
     if m.get("genre"):

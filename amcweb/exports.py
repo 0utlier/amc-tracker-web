@@ -12,8 +12,8 @@ from openpyxl.styles import Alignment, Font, PatternFill
 
 from .datefmt import compact, length_label, month_label, to_date
 
-TRACKER_HEADERS = ["DATE", "MOVIE", "LENGTH", "USER", "A-List Available", "Jonathan Purchased",
-                   "NEEDS REFUND", "NEEDS ALTERNATIVE", "NOTES"]
+TRACKER_HEADERS = ["DATE", "MOVIE", "LENGTH", "USER", "A-List Avail", "NEEDS ALT", "Jonathan Purchased",
+                   "NEEDS REFUND", "NOTES"]
 _HDR_FILL = PatternFill("solid", fgColor="1E1E32")
 _MONTH_FILL = PatternFill("solid", fgColor="DDF7F1")
 
@@ -55,8 +55,8 @@ def sort_tracker(movies):
 def _tracker_row(m, header):
     return [compact(m["dates"], header) if m["dates"] else "", m["title"], length_label(m.get("runtime")),
             ", ".join(m["users"]),
-            m.get("alist_available") or "", m.get("jonathan_purchased") or "", _yn(m["needs_refund"]),
-            _yn(m["needs_alternative"]), m.get("notes") or ""]
+            m.get("alist_available") or "", _yn(m["needs_alternative"]), m.get("jonathan_purchased") or "",
+            _yn(m["needs_refund"]), m.get("notes") or ""]
 
 
 def _style_header(ws, row=1):

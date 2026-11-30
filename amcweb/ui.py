@@ -24,13 +24,16 @@ def default_slugs():
 ICONS = {"Home": "🏠", "Tracker": "📋", "Settings": "⚙️", "History": "🕘"}
 BLANK = " "  # how an empty choice shows in the table (the grid draws a truly empty value as "None")
 CHOICE_COLS = {  # column -> (field, options); blank is always allowed
-    "A-List Available": ("alist_available", ["YES", "NO"]),
+    "A-List Avail": ("alist_available", ["YES", "NO"]),
     "Jonathan Purchased": ("jonathan_purchased", ["NEEDS Purchase", "x"]),
 }
 BOOL_COLS = {
     "NEEDS REFUND": "needs_refund",
-    "NEEDS ALTERNATIVE": "needs_alternative",
+    "NEEDS ALT": "needs_alternative",
 }
+
+TRACKER_COLUMNS = ["DATE", "MOVIE", "LENGTH", "USER", "A-List Avail", "NEEDS ALT",
+                   "Jonathan Purchased", "NEEDS REFUND", "NOTES"]
 
 CSS = """
 <style>
@@ -644,8 +647,10 @@ def _card_changed(store, movie_id, field, wkey):
 
 def tracker(store, user):
     st.title("📋 Shared tracker")
-    movies = exports.sort_tracker(store.list_tracker())
-    _fill_lengths(store, movies)
+    all_movies = exports.sort_tracker(store.list_tracker())
+    _fill_lengths(store, all_movies)
+    movies, only = _theatre_filter(store, all_movies)
+    st.session_state["trk_only"] = only
 
     bar = st.container(horizontal=True, vertical_alignment="center")
     view = bar.segmented_control("View", ["Table", "Cards"], key="trk_view",
@@ -654,11 +659,14 @@ def tracker(store, user):
     bar.button("🔄", help="Refresh to see everyone's latest changes")
     today = _today()
     with bar.popover("⬇️ Export"):
-        st.download_button("📊 Excel (.xlsx)", lambda: exports.tracker_xlsx(movies, today), "amc_tracker.xlsx",
+        st.download_button("📊 Excel (.xlsx)", lambda: exports.tracker_xlsx(all_movies, today), "amc_tracker.xlsx",
                            width="stretch", on_click="ignore")
-        st.download_button("📄 CSV (.csv)", lambda: exports.tracker_csv(movies, today), "amc_tracker.csv",
+        st.download_button("📄 CSV (.csv)", lambda: exports.tracker_csv(all_movies, today), "amc_tracker.csv",
                            "text/csv", width="stretch", on_click="ignore")
 
+    if all_movies and not movies:
+        st.info("No movies on the list are showing at the theaters you picked.")
+        return
     if not movies:
         st.info("The tracker is empty. Run a search on Home and add movies from the results.")
         undo = st.session_state.get("trk_undo")
@@ -675,7 +683,7 @@ def tracker(store, user):
         mid = int(click.open.split(":")[0])
         hit = next((m for m in movies if m["id"] == mid), None)
         if hit:
-            _showtimes_dialog(store, hit)
+            _showtimes_dialog(store, hit, only)
 
     for label, key, group in exports.tracker_groups(movies, today):
         archived = key == exports.ARCHIVE
@@ -693,9 +701,9 @@ def tracker(store, user):
 
     undo = st.session_state.get("trk_undo")
     with st.expander("✏️ Edit a movie's dates"):
-        opts = {m["id"]: m["title"] for m in movies}
+        opts = {m["id"]: m["title"] for m in all_movies}
         eid = st.selectbox("Movie", list(opts), format_func=opts.get, key="trk_edit_pick")
-        em = next(m for m in movies if m["id"] == eid)
+        em = next(m for m in all_movies if m["id"] == eid)
         etext = st.text_input("Dates", value=compact(em["dates"], exports.ARCHIVE),
                               key="trk_edit_text_{}_{}".format(eid, ver),
                               help="Like: Nov 16-19, 26-30, Dec 1-3  (or 16-19 & 21 for this month)")
@@ -775,7 +783,44 @@ export default function (component) {
 _date_click = st.components.v2.component("amc_tracker_date_click", js=_DATE_CLICK_JS, isolate_styles=False)
 
 
-def _merged_showtimes(store, movie):
+@st.cache_data(ttl=300, show_spinner=False)
+def _movie_theatres_cached(kind, ids):
+    return get_store().movie_theatres(list(ids))
+
+
+def _show_all_theatres(names):
+    st.session_state["trk_theatres"] = list(names)
+
+
+def _theatre_filter(store, movies):
+    """Theater pills for the tracker. Movies not showing at any picked theater are left off the
+    page entirely (movies with no saved showtimes yet always stay). Returns (movies, picked ids or None)."""
+    tmap = _movie_theatres_cached(store.kind, tuple(sorted(m["amc_movie_id"] for m in movies if m.get("amc_movie_id"))))
+    names = {}
+    for per in tmap.values():
+        names.update(per)
+    if len(names) < 2:
+        return movies, None
+    order = sorted(names, key=lambda t: names[t])
+    known = set(st.session_state.get("trk_theatres_known", []))
+    current = st.session_state.get("trk_theatres", order)
+    # keep the picks, drop theaters that no longer appear, and switch on any new ones
+    st.session_state["trk_theatres"] = [t for t in order if t in current or t not in known]
+    st.session_state["trk_theatres_known"] = order
+    row = st.container(horizontal=True, vertical_alignment="center")
+    picked = row.pills("Theaters", order, selection_mode="multi", key="trk_theatres",
+                       format_func=lambda t: names[t], label_visibility="collapsed")
+    if len(picked or []) < len(order):
+        row.button("Show all", type="tertiary", on_click=_show_all_theatres, args=(order,))
+    if not picked:
+        st.caption("Pick at least one theater.")
+        return [], set()
+    only = set(picked)
+    kept = [m for m in movies if not tmap.get(m.get("amc_movie_id")) or set(tmap[m["amc_movie_id"]]) & only]
+    return kept, (None if only == set(order) else only)
+
+
+def _merged_showtimes(store, movie, only=None):
     """Showtimes for a tracked movie from all saved runs (newest run wins), limited to its list dates."""
     keep = {str(d) for d in movie["dates"]}
     merged, info = {}, {}
@@ -783,6 +828,8 @@ def _merged_showtimes(store, movie):
         for t in r["meta_theatres"]:
             info.setdefault(str(t["id"]), t)
         for tid, th in r["theatres"].items():
+            if only is not None and str(tid) not in only:
+                continue  # theater hidden on the tracker
             for d, shows in (th.get("dates") or {}).items():
                 if d in keep:
                     merged.setdefault(tid, {"name": th["name"], "dates": {}})["dates"].setdefault(d, shows)
@@ -790,13 +837,13 @@ def _merged_showtimes(store, movie):
 
 
 @st.dialog("🎟️ Showtimes", width="large")
-def _showtimes_dialog(store, movie):
+def _showtimes_dialog(store, movie, only=None):
     title = movie["title"]
     st.markdown("### [{}]({})".format(title, movie["movie_url"]) if movie.get("movie_url") else "### " + title)
     st.caption(" · ".join(x for x in (compact(movie["dates"], exports.ARCHIVE) or "no dates",
                                       ", ".join(movie["users"]) or "nobody yet",
                                       length_label(movie.get("runtime"))) if x))
-    merged, info = _merged_showtimes(store, movie)
+    merged, info = _merged_showtimes(store, movie, only)
     covered = {d for th in merged.values() for d in th["dates"]}
     other = [d for d in movie["dates"] if str(d) not in covered]
     if not merged:
@@ -826,7 +873,7 @@ def _month_table(store, header, group, ver):
                      else (m["dates"][0].year, m["dates"][0].month) for m in group]
     st.data_editor(
         df, key=ed_key, hide_index=True, width="stretch", num_rows="fixed",
-        disabled=["DATE", "MOVIE", "LENGTH"],
+        disabled=["DATE", "MOVIE", "LENGTH"], column_order=TRACKER_COLUMNS,
         height=36 * (len(df) + 1) + 4,
         on_change=_tracker_changed, args=(store, ed_key, [m["id"] for m in group], parse_headers),
         column_config={
@@ -839,7 +886,7 @@ def _month_table(store, header, group, ver):
             **{c: st.column_config.SelectboxColumn(c, options=[*opts, BLANK], required=True, width=150,
                                                    help="Pick one, or the empty choice to leave it blank")
                for c, (_, opts) in CHOICE_COLS.items()},
-            **{c: st.column_config.CheckboxColumn(c, width=128) for c in BOOL_COLS},
+            **{c: st.column_config.CheckboxColumn(c, width=100 if c == "NEEDS ALT" else 128) for c in BOOL_COLS},
             "NOTES": st.column_config.TextColumn("NOTES", width=210),
         },
     )
@@ -852,7 +899,7 @@ def _movie_card(store, header, m, ver):
         if m["dates"]:
             if st.button("📅 {}".format(compact(m["dates"], header)), key="trk_c_{}_dates_{}".format(m["id"], ver),
                          type="tertiary", help="See every showtime"):
-                _showtimes_dialog(store, m)
+                _showtimes_dialog(store, m, st.session_state.get("trk_only"))
         st.markdown('<div class="muted">{}👤 {}</div>'.format(
             "⏱ {} &nbsp;·&nbsp; ".format(length_label(m.get("runtime"))) if m.get("runtime") else "",
             ", ".join(m["users"]) or "—"),
