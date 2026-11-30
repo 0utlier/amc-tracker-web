@@ -1,0 +1,1038 @@
+"""All the screens: Home, Tracker, Settings, History, plus the run-results view."""
+from __future__ import annotations
+
+import re
+from datetime import datetime, timezone
+from itertools import groupby
+
+import pandas as pd
+import streamlit as st
+
+from . import amc, exports, report, snapshot
+from .store import location_label, location_of
+from .config import secret, truthy
+from .datefmt import compact, friday_weeks, length_label, month_label, parse, to_date
+
+SECTIONS = ["Home", "Tracker", "Settings", "History"]
+DEFAULT_SLUGS = ["amc-river-east-21", "amc-roosevelt-collection-16",
+                 "amc-newcity-14", "amc-village-crossing-18"]
+
+
+def default_slugs():
+    raw = secret("DEFAULT_THEATRE_SLUGS", "")
+    return [x.strip() for x in str(raw).split(",") if x.strip()] or DEFAULT_SLUGS
+ICONS = {"Home": "🏠", "Tracker": "📋", "Settings": "⚙️", "History": "🕘"}
+BLANK = " "  # how an empty choice shows in the table (the grid draws a truly empty value as "None")
+CHOICE_COLS = {  # column -> (field, options); blank is always allowed
+    "A-List Avail": ("alist_available", ["YES", "NO"]),
+    "Jonathan Purchased": ("jonathan_purchased", ["NEEDS Purchase", "x"]),
+}
+BOOL_COLS = {
+    "NEEDS REFUND": "needs_refund",
+    "NEEDS ALT": "needs_alternative",
+}
+
+TRACKER_COLUMNS = ["DATE", "MOVIE", "LENGTH", "USER", "A-List Avail", "NEEDS ALT",
+                   "Jonathan Purchased", "NEEDS REFUND", "NOTES"]
+
+CSS = """
+<style>
+/* Full width, edge to edge. !important so it wins over Streamlit's own layout rules
+   in every Streamlit version (they've renamed these containers over time). */
+[data-testid="stMainBlockContainer"], [data-testid="stAppViewBlockContainer"],
+.block-container, .stMainBlockContainer, section.main > div {
+  max-width: 100% !important; width: 100% !important;
+  padding-left: .5rem !important; padding-right: .5rem !important;
+  padding-top: 4.5rem !important; padding-bottom: 4rem !important; }
+@media (max-width: 640px) {
+  [data-testid="stMainBlockContainer"], [data-testid="stAppViewBlockContainer"],
+  .block-container, .stMainBlockContainer { padding-top: 4rem !important; }
+  h1 { font-size: 1.55rem !important; }
+  h3 { font-size: 1.15rem !important; }
+}
+.month-h { font-size: .8rem; font-weight: 700; letter-spacing: .1em; text-transform: uppercase;
+  color: #00d4a8; margin: 1.6rem 0 .4rem; border-bottom: 1px solid rgba(255,255,255,.08);
+  padding-bottom: .3rem; }
+.month-h .weeks { color: #a9a9b2; }  /* same grey as the table's column titles */
+.month-h.archived { color: #c5c5d4; margin-top: 2.6rem; }
+.muted { color: #c5c5d4; font-size: .85rem; }
+.pill { display: inline-block; font-size: .68rem; font-weight: 700; padding: 1px 7px;
+  border-radius: 4px; background: #000; color: #fff; font-style: italic; letter-spacing: .1em; }
+.stButton > button, .stDownloadButton > button { min-height: 2.8rem; }
+[class*="st-key-reset_zone"] button { background: #b3261e !important; border-color: #b3261e !important;
+  color: #fff !important; }
+[class*="st-key-reset_zone"] button:hover { background: #d93025 !important; border-color: #d93025 !important; }
+.summary { display: flex; gap: .6rem; margin: .4rem 0 1rem; }
+.summary > div { flex: 1; background: #1e1e32; border: 1px solid rgba(255,255,255,.08);
+  border-radius: 12px; padding: .7rem .5rem; text-align: center; }
+.summary b { display: block; font-size: 1.45rem; }
+.summary span { font-size: .75rem; color: #c5c5d4; }
+/* Streamlit's grey text (captions, disabled labels), brought halfway to white */
+[data-testid="stCaptionContainer"] { opacity: .8 !important; }
+label[data-testid="stWidgetLabel"][disabled] p { color: rgba(232, 232, 240, .7) !important; }
+</style>
+"""
+
+
+# ── Shared resources ──────────────────────────────────────────────────────────
+def get_store():
+    # The code's timestamp is part of the cache key, so after an update the site
+    # builds a fresh connection instead of reusing one made by the old code.
+    from pathlib import Path
+    stamp = max(Path(__file__).with_name(n).stat().st_mtime for n in ("store.py", "ui.py"))
+    return _make_store(stamp)
+
+
+@st.cache_resource(max_entries=1)
+def _make_store(stamp):  # no leading underscore: Streamlit must include it in the cache key
+    import importlib
+    from . import store as store_mod
+    importlib.reload(store_mod)  # always build from the newest code
+    url, key = secret("SUPABASE_URL"), secret("SUPABASE_KEY")
+    if url and key:
+        return store_mod.SupabaseStore(url, key)
+    return store_mod.LocalStore(secret("LOCAL_DATA_DIR", "local_data"))
+
+
+@st.cache_data(max_entries=40, show_spinner=False)
+def _cached_run(_store, run_id, kind):
+    # Saved runs never change, so each one is fetched from the database only once.
+    meta, movies = _store.get_run(run_id)
+    return meta, movies, (_store.screenshot(meta.get("screenshot_path")) if meta else None)
+
+
+# The run report is shown as its own page inside a frame, exactly like opening the
+# .html file: the browser scrolls it on its own, separate from Streamlit's page, and
+# it's created once and never reloaded. Taps on +/- and "Open shared list" come out
+# through window.__amcrSend; who-has-what goes in through __amcrApply.
+REPORT_JS = r"""
+export default function (component) {
+  const { data, setTriggerValue, parentElement } = component;
+  window.__amcrSend = setTriggerValue;
+  window.__amcrState = { tracked: data.tracked, me: data.me, colors: data.colors };
+  let fr = parentElement.querySelector(':scope > iframe.amcr-frame');
+  if (!fr) {
+    fr = document.createElement('iframe');
+    fr.className = 'amcr-frame';
+    fr.title = 'Run report';
+    fr.style.cssText = 'width:100%;border:0;display:block;border-radius:12px;background:#0d0d12;' +
+                       'height:calc(100dvh - 90px);min-height:520px';
+    parentElement.appendChild(fr);
+  }
+  if (fr.__html !== data.html) {
+    fr.__html = data.html;
+    fr.srcdoc = data.html;
+  }
+  try {
+    if (fr.contentWindow && fr.contentWindow.__amcrApply) fr.contentWindow.__amcrApply(window.__amcrState);
+  } catch (e) {}
+}
+"""
+_report_component = st.components.v2.component("amc_run_report", js=REPORT_JS, isolate_styles=False)
+
+
+# Phones: the report sits right in the page (scrolls with it, like the first version).
+# iPhones draw this smoothly; the frame above is only needed for desktop browsers.
+INLINE_JS = r"""
+export default function (component) {
+  const { data, setTriggerValue, parentElement } = component;
+  let box = parentElement.querySelector(':scope > .amcr-host');
+  if (!box) {
+    box = document.createElement('div');
+    box.className = 'amcr-host';
+    parentElement.appendChild(box);
+  }
+  box.__send = setTriggerValue;
+  box.__data = data;
+  if (box.__html !== data.html) { box.__html = data.html; box.innerHTML = data.html; }
+  if (!box.__bound) { bind(box); box.__bound = true; }
+  applyState(box);
+
+  function names(list) {
+    return list.length < 2 ? list.join('') : list.slice(0, -1).join(', ') + ' & ' + list[list.length - 1];
+  }
+
+  function paintTags(root, tracked, colors, me) {
+    root.querySelectorAll('.who-tags[data-mid]').forEach(function (box) {
+      var users = (tracked[box.dataset.mid] || []).filter(function (u) { return u !== me; });
+      var key = users.join('|');
+      if (box.__key === key) return;
+      box.__key = key;
+      box.textContent = '';
+      users.forEach(function (u) {
+        var t = document.createElement('span');
+        t.className = 'utag';
+        t.textContent = (u || '?').charAt(0).toUpperCase();
+        t.title = u + ' added this';
+        t.style.background = (colors && colors[u]) || '#9ca3af';
+        box.appendChild(t);
+      });
+    });
+  }
+  function applyState(box) {
+    const tracked = (box.__data && box.__data.tracked) || {}, me = box.__data && box.__data.me;
+    paintTags(box, tracked, box.__data && box.__data.colors, me);
+    box.querySelectorAll('.list-btn[data-mid]').forEach(function (b) {
+      const users = tracked[b.dataset.mid] || [];
+      const mine = users.indexOf(me) >= 0;
+      const others = users.filter(function (u) { return u !== me; });
+      b.disabled = false;
+      b.classList.toggle('remove', mine);
+      b.classList.toggle('add', !mine);
+      b.textContent = mine ? '−' : '+';
+      b.title = mine ? 'Remove from the shared list'
+                     : 'Add to the shared list' + (others.length ? ' (' + names(others) + ' has it)' : '');
+    });
+    box.querySelectorAll('.who-too[data-mid]').forEach(function (el) {
+      const users = tracked[el.dataset.mid] || [];
+      const others = users.filter(function (u) { return u !== me; });
+      el.textContent = others.length
+        ? '👥 ' + names(others) + (users.indexOf(me) >= 0 ? ' added this too!' : ' already added this')
+        : '';
+    });
+  }
+  function closeAll() {
+    document.querySelectorAll('.amcr-overlay.open').forEach(function (m) { m.classList.remove('open'); });
+    document.body.style.overflow = '';
+  }
+  function applyFilter(root) {
+    const active = Array.from(root.querySelectorAll('.theatre-toggle.active')).map(function (b) { return b.dataset.amcrTid; });
+    root.querySelectorAll('.card').forEach(function (card) {
+      const tids = (card.dataset.theatres || '').split(',');
+      card.classList.toggle('dimmed', !tids.some(function (t) { return active.indexOf(t) >= 0; }));
+    });
+  }
+  function bind(box) {
+    if (!window.__amcrEsc) {
+      window.__amcrEsc = true;
+      document.addEventListener('keydown', function (e) { if (e.key === 'Escape') closeAll(); });
+    }
+    box.addEventListener('click', function (e) {
+      const t = e.target;
+      if (!t || !t.closest) return;
+      const lb = t.closest('.list-btn[data-mid]');
+      if (lb) {
+        if (lb.disabled) return;
+        const act = lb.classList.contains('remove') ? 'remove' : 'add';
+        box.querySelectorAll('.list-btn[data-mid="' + lb.dataset.mid + '"]').forEach(function (b) {
+          b.disabled = true; b.textContent = '…';
+        });
+        box.__send('toggle', act + ':' + lb.dataset.mid + ':' + Date.now());
+        return;
+      }
+      if (t.closest('[data-amcr-goto]')) {
+        closeAll();
+        window.scrollTo(0, 0);
+        box.__send('goto', 'tracker:' + Date.now());
+        return;
+      }
+      const opener = t.closest('[data-amcr-open]');
+      if (opener) {
+        const m = box.querySelector('#' + CSS.escape(opener.dataset.amcrOpen));
+        if (m) { m.classList.add('open'); document.body.style.overflow = 'hidden'; }
+        return;
+      }
+      if (t.closest('[data-amcr-close]') || t.classList.contains('amcr-overlay')) { closeAll(); return; }
+      const tog = t.closest('[data-amcr-tid]');
+      if (tog) {
+        const root = tog.closest('.amcr');
+        if (tog.classList.contains('active') && root.querySelectorAll('.theatre-toggle.active').length === 1) return;
+        tog.classList.toggle('active');
+        applyFilter(root);
+        return;
+      }
+      const reset = t.closest('[data-amcr-reset]');
+      if (reset) {
+        const r = reset.closest('.amcr');
+        r.querySelectorAll('.theatre-toggle').forEach(function (b) { b.classList.add('active'); });
+        applyFilter(r);
+      }
+    });
+  }
+}
+"""
+_inline_component = st.components.v2.component("amc_run_report_inline", js=INLINE_JS, isolate_styles=False)
+
+
+@st.cache_data(max_entries=20, show_spinner=False)
+def _report_html(user_name, run_id, show_times, when, phone, _meta, _movies):
+    # Built once per run (+ setting), so the page sends identical HTML and the browser keeps it.
+    if phone:
+        return report.render_fragment(user_name, _meta, _movies, prefix="r", when_text=when,
+                                      show_times=show_times, interactive=True)
+    return report.render_frame_page(user_name, _meta, _movies, when, show_times)
+
+
+def demo_mode() -> bool:
+    return truthy(secret("DEMO_MODE", "")) or not secret("AMC_VENDOR_KEY")
+
+
+@st.cache_data(ttl=24 * 3600, show_spinner=False)
+def _all_theatres(vendor_key):
+    return amc.AmcClient(vendor_key).all_theatres()
+
+
+@st.cache_data(ttl=30 * 24 * 3600, show_spinner=False)
+def _geocode(zip_code):
+    return amc.geocode_zip(zip_code)
+
+
+def _is_phone() -> bool:
+    try:
+        ua = st.context.headers.get("User-Agent", "")
+    except Exception:
+        return False
+    return any(k in ua for k in ("iPhone", "Android", "Mobile"))
+
+
+def _when(iso) -> str:
+    try:
+        dt = datetime.fromisoformat(str(iso))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        tz = st.context.timezone
+        if tz:
+            from zoneinfo import ZoneInfo
+            dt = dt.astimezone(ZoneInfo(tz))
+        return dt.strftime("%a %b %-d · %-I:%M %p")
+    except Exception:
+        return str(iso)[:16]
+
+
+def _go(section):
+    st.session_state["section"] = section
+
+
+def _names(names):
+    names = list(names)
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " & " + names[-1]
+
+
+def _blip(title, action, extra=""):
+    """Toast text: movie title, then what happened, then who else (each on its own line)."""
+    lines = ["**{}**".format(title.replace("*", "\\*")), action] + ([extra] if extra else [])
+    return "  \n".join(lines)
+
+
+USER_COLORS = ["#38bdf8", "#f472b6", "#facc15", "#a3e635", "#fb923c", "#c084fc", "#2dd4bf", "#f87171"]
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _user_colors_cached(kind, names):
+    return {n: USER_COLORS[i % len(USER_COLORS)] for i, n in enumerate(names)}
+
+
+def _user_colors(store):
+    """Each person's letter color on the posters (same order as they were added: JD, Meagan, Kevin…)."""
+    names = tuple(u["display_name"] for u in store.list_users())
+    return _user_colors_cached(store.kind, names)
+
+
+def _fill_lengths(store, movies):
+    """Movies on the list without a length get it from saved runs (once; then it's stored)."""
+    missing = [m for m in movies if not m.get("runtime") and m.get("amc_movie_id")]
+    if not missing:
+        return
+    try:
+        found = store.runtimes([m["amc_movie_id"] for m in missing])
+        for m in missing:
+            if found.get(m["amc_movie_id"]):
+                m["runtime"] = found[m["amc_movie_id"]]
+                store.update_movie(m["id"], {"runtime": m["runtime"]})
+    except Exception:
+        pass  # before update_7.sql is run there's nowhere to store it; the column just stays blank
+
+
+def _refresh_tracker_dates(store, run_movies):
+    """Movies already on the shared list get any new show dates this run found."""
+    found = {m.get("amc_movie_id"): {to_date(d) for d in m["dates"]} for m in run_movies}
+    changed = 0
+    for t in store.list_tracker():
+        new = found.get(t["amc_movie_id"], set()) - set(t["dates"])
+        if new:
+            store.add_dates(t["id"], sorted(new))
+            changed += 1
+    return changed
+
+
+def _today():
+    """Today in the viewer's time zone (falls back to the server's)."""
+    from datetime import date as _date, datetime as _dt
+    try:
+        tz = st.context.timezone
+        if tz:
+            from zoneinfo import ZoneInfo
+            return _dt.now(ZoneInfo(tz)).date()
+    except Exception:
+        pass
+    return _date.today()
+
+
+def _go_to_tracker():
+    st.session_state["section"] = "Tracker"
+
+
+# ── Landing page (the bare URL) ───────────────────────────────────────────────
+def landing(user_pages):
+    st.markdown(CSS, unsafe_allow_html=True)
+    st.title("🎬 AMC Movie Tracker")
+    st.write("Who's this?")
+    for page in user_pages:
+        st.page_link(page, label=page.title, icon="🍿")
+    st.caption("Tip: bookmark your own page, or add it to your iPhone Home Screen "
+               "(Share → Add to Home Screen).")
+
+
+# ── Per-user page ─────────────────────────────────────────────────────────────
+def user_page(slug):
+    st.markdown(CSS, unsafe_allow_html=True)
+    store = get_store()
+    user = store.get_user(slug)
+    if not user:
+        st.error("No user called '{}'.".format(slug))
+        return
+
+    if st.session_state.get("slug") != slug:  # one browser visiting a different person's page
+        for k in [k for k in st.session_state if k.startswith(("set_", "run_", "trk_"))]:
+            del st.session_state[k]
+        st.session_state["slug"] = slug
+        st.session_state["section"] = st.query_params.get("tab", "Home").title()
+        st.session_state.pop("current_run", None)
+    if st.session_state.pop("goto_home", False):  # set before the tab bar is drawn
+        st.session_state["section"] = "Home"
+    if st.session_state.get("section") not in SECTIONS:  # e.g. tapped the selected tab again
+        st.session_state["section"] = st.session_state.get("section_last", "Home")
+    st.session_state["section_last"] = st.session_state["section"]
+
+    if store.kind == "local":
+        st.info("Local test mode — data is saved on this computer only. Add Supabase keys to share it.",
+                icon="💾")
+    if demo_mode():
+        st.warning("Demo mode — searches return sample movies, not real AMC data.", icon="🧪")
+
+    st.segmented_control(
+        "Section", SECTIONS, key="section", label_visibility="collapsed",
+        format_func=(lambda s: s) if _is_phone() else (lambda s: "{} {}".format(ICONS[s], s)),
+    )
+    section = st.session_state.get("section") or "Home"
+    st.query_params["tab"] = section.lower()
+
+    {"Home": home, "Tracker": tracker, "Settings": settings,
+     "History": history}[section](store, user)
+
+
+# ── Home ──────────────────────────────────────────────────────────────────────
+def _places(store, slug):
+    """Places this person has searched, most recent first: 'default' and/or ZIP codes."""
+    out = []
+    for r in store.list_runs(slug):
+        loc = location_of(r.get("zip"))
+        if loc not in out:
+            out.append(loc)
+    return out
+
+
+def _switch_place(store, slug, key):
+    latest = store.list_runs(slug, st.session_state[key])[:1]
+    if latest:
+        st.session_state["current_run"] = latest[0]["id"]
+
+
+def home(store, user):
+    slug = user["slug"]
+    if not st.session_state.get("current_run"):
+        # Coming back to the site: show the latest run for the saved setting (its own track),
+        # or the latest run anywhere if that place hasn't been searched yet.
+        latest = store.list_runs(slug, location_of(user.get("zip")))[:1]
+        if latest:
+            st.session_state["current_run"] = latest[0]["id"]
+    run_id = st.session_state.get("current_run")
+    meta = _cached_run(store, run_id, store.kind)[0] if run_id else None
+    if run_id and not meta:  # that run was deleted (e.g. pruned)
+        st.session_state.pop("current_run", None)
+        _cached_run.clear()
+        st.rerun()
+    if meta:
+        # Results showing: one slim line, so the report starts near the top of the page.
+        loc = location_of(meta.get("zip"))
+        days = user["days"]  # always the saved setting, so a new day count takes effect on the next run
+        bar = st.container(horizontal=True, vertical_alignment="center", key="results_bar")
+        phone = _is_phone()
+        bar.markdown("**{}**".format(user["display_name"]) if phone
+                     else "**Hi, {}**".format(user["display_name"]))
+        places = _places(store, slug)
+        if len(places) > 1:  # switch between the places you've searched
+            pkey = "home_place_{}".format(run_id)
+            bar.selectbox("Place", places, index=places.index(loc) if loc in places else 0,
+                          format_func=location_label, key=pkey, label_visibility="collapsed",
+                          width=170 if phone else 210, on_change=_switch_place, args=(store, slug, pkey))
+        else:
+            bar.markdown(location_label(loc))
+        bar.markdown("{}d".format(days) if phone else "{} days".format(days))
+        if bar.button("▶️" if phone else "▶️ Run again", type="primary",
+                      help="Search {} again".format(location_label(loc))):
+            if run_search(store, user, meta.get("zip"), user["theatre_count"], days):
+                st.rerun()
+            return
+        render_run(store, user, run_id, key="home", show_shot=False, toolbar=bar)
+        return
+
+    st.title("Hi, {} 👋".format(user["display_name"]))
+    st.markdown(
+        '<div class="summary"><div><b>{}</b><span>ZIP code</span></div>'
+        '<div><b>{}</b><span>Theaters</span></div><div><b>{}</b><span>Days ahead</span></div></div>'
+        .format(user.get("zip") or "Default",
+                user["theatre_count"] if user.get("zip") else len(default_slugs()),
+                user["days"]), unsafe_allow_html=True)
+    if not user.get("zip"):
+        st.caption("No ZIP set, so searches use the default theaters: River East, Roosevelt Collection, "
+                   "NewCity and Village Crossing.")
+
+    if st.button("▶️  Run Using My Defaults", type="primary", width="stretch"):
+        if run_search(store, user, user.get("zip"), user["theatre_count"], user["days"]):
+            st.rerun()
+    b1, b2 = st.columns(2)
+    b1.button("⚙️  Change Search Settings", width="stretch", on_click=_go, args=("Settings",))
+    b2.button("🕘  My Last 5 Runs", width="stretch", on_click=_go, args=("History",))
+
+
+def run_search(store, user, zip_code, count, days):
+    """Runs the AMC search, saves it to history, and shows it on Home. Returns True on success."""
+    ok = False
+    with st.status("Searching AMC…", expanded=True) as status:
+        try:
+            if demo_mode():
+                theatres = amc.demo_theatres(count if zip_code else len(default_slugs()), not zip_code)
+            elif not zip_code:
+                st.write("🎬 Using the default theaters…")
+                theatres = amc.by_slugs(_all_theatres(secret("AMC_VENDOR_KEY")), default_slugs())
+                if not theatres:
+                    status.update(label="Couldn't find the default theaters on AMC", state="error")
+                    return
+                count = len(theatres)
+            else:
+                st.write("📍 Finding theaters near {}…".format(zip_code))
+                lat, lon = _geocode(zip_code)
+                if lat is None:
+                    status.update(label="Couldn't find ZIP {}".format(zip_code), state="error")
+                    return
+                theatres = amc.nearest(_all_theatres(secret("AMC_VENDOR_KEY")), lat, lon, count)
+                if not theatres:
+                    status.update(label="No AMC theaters found near {}".format(zip_code), state="error")
+                    return
+            for t in theatres:
+                st.write("• {}{}".format(t["name"], "" if t.get("miles") is None
+                                          else " — {:.1f} mi".format(t["miles"])))
+
+            bar = st.progress(0.0, text="Checking showtimes…")
+            prog = lambda frac, msg: bar.progress(min(frac, 1.0), text=msg)
+            if demo_mode():
+                results = amc.demo_scan(theatres, days, prog)
+            else:
+                results = amc.AmcClient(secret("AMC_VENDOR_KEY")).scan(theatres, days, prog)
+
+            meta = {"run_at": datetime.now(timezone.utc).isoformat(), "zip": zip_code,
+                    "theatre_count": count, "days": days, "theatres": theatres,
+                    "empty_days": results["empty_days"]}
+            store.flag_new(user["slug"], results["movies"], location_of(zip_code))
+            st.write("📸 Saving screenshot & history…")
+            png = snapshot.render(user["display_name"], meta, results["movies"], st.context.timezone)
+            run_id = store.save_run(user["slug"], meta, results["movies"], png)
+            st.session_state["current_run"] = run_id
+            n = _refresh_tracker_dates(store, results["movies"])
+            if n:
+                st.write("📋 Added new show dates to {} movie{} on the shared list".format(n, "" if n == 1 else "s"))
+            status.update(label="Found {} movies".format(len(results["movies"])),
+                          state="complete", expanded=False)
+            ok = True
+        except amc.AmcError as e:
+            status.update(label="AMC error: {}".format(e), state="error")
+        except Exception as e:  # keep the page alive and show what broke
+            status.update(label="Something went wrong: {}".format(e), state="error")
+            st.exception(e)
+    return ok
+
+
+# ── Run results (used on Home and in History) ────────────────────────────────
+def render_run(store, user, run_id, key, show_shot=True, toolbar=None):
+    meta, movies, png = _cached_run(store, run_id, store.kind)
+    if not meta:
+        _cached_run.clear()
+        st.warning("That run is no longer saved.")
+        return
+    movies = sorted(movies, key=lambda m: (str(m["dates"][0]) if m["dates"] else "", m["title"].lower()))
+    when = _when(meta["run_at"])
+    show_times = bool(user.get("show_times"))
+
+    stamp = str(meta["run_at"])[:16].replace(":", "").replace("T", "_")
+    name = user["display_name"]
+    with (toolbar or st.container()).popover("⬇️" if _is_phone() else "⬇️ Download", help="Download this run"):
+        st.download_button("🌐 Report (.html)", lambda: report.render_page(name, meta, movies, when, show_times),
+                           "amc_report_{}.html".format(stamp), "text/html", key="{}_html".format(key),
+                           on_click="ignore", width="stretch")
+        st.download_button("📊 Excel", lambda: exports.run_xlsx(name, meta, movies, png),
+                           "amc_run_{}.xlsx".format(stamp), key="{}_xlsx".format(key), on_click="ignore",
+                           width="stretch")
+        st.download_button("📄 CSV", lambda: exports.run_csv(meta, movies), "amc_run_{}.csv".format(stamp),
+                           "text/csv", key="{}_csv".format(key), on_click="ignore", width="stretch")
+        if png:
+            st.download_button("📸 Screenshot", png, "amc_run_{}.png".format(stamp), "image/png",
+                               key="{}_png".format(key), on_click="ignore", width="stretch")
+            if show_shot:
+                st.image(png, width="stretch")
+
+    tracked = {str(t["amc_movie_id"]): list(t["users"]) for t in store.list_tracker()}
+    phone = _is_phone()
+    html = _report_html(user["display_name"], run_id, show_times, when, phone, meta, movies)
+    res = (_inline_component if phone else _report_component)(
+                            key="report_{}_{}".format(key, "phone" if phone else "desk"),
+                            data={"html": html, "tracked": tracked, "me": user["display_name"],
+                                  "colors": _user_colors(store)},
+                            on_toggle_change=lambda: None, on_goto_change=_go_to_tracker)
+    if res and res.toggle:
+        action, mid = res.toggle.split(":")[:2]
+        m = next((x for x in movies if str(x.get("amc_movie_id")) == mid), None)
+        if m and action == "add":
+            others = [u for u in tracked.get(mid, []) if u != user["display_name"]]
+            store.add_to_tracker(user["display_name"], {**m, "dates": [to_date(d) for d in m["dates"]]})
+            st.toast(_blip(m["title"], "Added to the list",
+                           "{} added it too!".format(_names(others)) if others else ""), icon="✅")
+        elif m and action == "remove":
+            others = [u for u in tracked.get(mid, []) if u != user["display_name"]]
+            store.remove_from_tracker(user["display_name"], m["amc_movie_id"])
+            st.toast(_blip(m["title"], "Removed from the list",
+                           "{} still {} it".format(_names(others), "has" if len(others) == 1 else "have")
+                           if others else ""), icon="➖")
+        st.rerun()  # refresh the +/- state from the database
+
+
+# ── Shared tracker ────────────────────────────────────────────────────────────
+def _tracker_changed(store, ed_key, ids, headers):
+    changes = st.session_state[ed_key].get("edited_rows", {})
+    saved = 0
+    for idx, change in changes.items():
+        movie_id = ids[int(idx)]
+        header = headers[int(idx)]
+        fields = {}
+        for col, val in change.items():
+            if col == "DATE":
+                try:
+                    fields["dates"] = parse(val, header)
+                except ValueError as e:
+                    st.toast("Date not saved: {}".format(e), icon="⚠️")
+            elif col == "MOVIE":
+                if (val or "").strip():
+                    fields["title"] = val.strip()
+            elif col == "USER":
+                fields["users"] = [u.strip() for u in (val or "").split(",") if u.strip()]
+            elif col == "NOTES":
+                fields["notes"] = val or ""
+            elif col in CHOICE_COLS:
+                fields[CHOICE_COLS[col][0]] = (val or "").strip()
+            elif col in BOOL_COLS:
+                fields[BOOL_COLS[col]] = bool(val)
+        if fields:
+            store.update_movie(movie_id, fields)
+            saved += 1
+    st.session_state["trk_ver"] = st.session_state.get("trk_ver", 0) + 1
+    if saved:
+        st.toast("Saved", icon="✅")
+
+
+def _card_changed(store, movie_id, field, wkey):
+    val = st.session_state[wkey]
+    store.update_movie(movie_id, {field: ("" if val is None else val)})
+    st.toast("Saved", icon="✅")
+
+
+def tracker(store, user):
+    st.title("📋 Shared tracker")
+    all_movies = exports.sort_tracker(store.list_tracker())
+    _fill_lengths(store, all_movies)
+    movies, only = _theatre_filter(store, all_movies)
+    st.session_state["trk_only"] = only
+
+    bar = st.container(horizontal=True, vertical_alignment="center")
+    view = bar.segmented_control("View", ["Table", "Cards"], key="trk_view",
+                                 default="Table",
+                                 label_visibility="collapsed") or "Table"
+    bar.button("🔄", help="Refresh to see everyone's latest changes")
+    today = _today()
+    with bar.popover("⬇️ Export"):
+        st.download_button("📊 Excel (.xlsx)", lambda: exports.tracker_xlsx(all_movies, today), "amc_tracker.xlsx",
+                           width="stretch", on_click="ignore")
+        st.download_button("📄 CSV (.csv)", lambda: exports.tracker_csv(all_movies, today), "amc_tracker.csv",
+                           "text/csv", width="stretch", on_click="ignore")
+
+    if all_movies and not movies:
+        st.info("No movies on the list are showing at the theaters you picked.")
+        return
+    if not movies:
+        st.info("The tracker is empty. Run a search on Home and add movies from the results.")
+        undo = st.session_state.get("trk_undo")
+        if undo:  # removed the last one: still offer Undo
+            row = st.container(horizontal=True, vertical_alignment="center")
+            row.button("↩️ Undo", key="trk_undo_btn", type="primary", on_click=_undo_remove, args=(store,))
+            row.caption("Removed “{}”".format(undo["title"]))
+        return
+    st.caption("Edits save automatically. Click a movie's dates to see every showtime.")
+
+    ver = st.session_state.get("trk_ver", 0)
+    click = _date_click(key="trk_date_click", on_open_change=lambda: None)
+    if click and click.open:
+        mid = int(click.open.split(":")[0])
+        hit = next((m for m in movies if m["id"] == mid), None)
+        if hit:
+            _showtimes_dialog(store, hit, only)
+
+    for label, key, group in exports.tracker_groups(movies, today):
+        archived = key == exports.ARCHIVE
+        if archived:
+            st.markdown('<div class="month-h archived">🗄️ Archived · {} movie{} whose last date has passed</div>'
+                        .format(len(group), "" if len(group) == 1 else "s"), unsafe_allow_html=True)
+        else:
+            weeks = ' <span class="weeks">({})</span>'.format(friday_weeks(*key)) if key[0] != 9999 else ""
+            st.markdown('<div class="month-h">{}{}</div>'.format(label, weeks), unsafe_allow_html=True)
+        if view == "Table":
+            _month_table(store, key, group, ver)
+        else:
+            for m in group:
+                _movie_card(store, key, m, ver)
+
+    undo = st.session_state.get("trk_undo")
+    with st.expander("✏️ Edit a movie's dates"):
+        opts = {m["id"]: m["title"] for m in all_movies}
+        eid = st.selectbox("Movie", list(opts), format_func=opts.get, key="trk_edit_pick")
+        em = next(m for m in all_movies if m["id"] == eid)
+        etext = st.text_input("Dates", value=compact(em["dates"], exports.ARCHIVE),
+                              key="trk_edit_text_{}_{}".format(eid, ver),
+                              help="Like: Nov 16-19, 26-30, Dec 1-3  (or 16-19 & 21 for this month)")
+        if st.button("Save dates", key="trk_edit_save"):
+            first = em["dates"][0] if em["dates"] else _today()
+            try:
+                store.update_movie(eid, {"dates": parse(etext, (first.year, first.month))})
+                st.session_state["trk_ver"] = ver + 1
+                st.toast(_blip(em["title"], "Dates updated"), icon="✅")
+                st.rerun()
+            except ValueError as e:
+                st.error("Couldn't read those dates: {}".format(e))
+
+    with st.expander("🗑️ Remove a movie from the tracker", expanded=bool(undo)):
+        options = {m["id"]: "{} ({})".format(m["title"], compact(m["dates"])) for m in movies}
+        mid = st.selectbox("Movie", list(options), format_func=options.get, key="trk_del_pick")
+        row = st.container(horizontal=True, vertical_alignment="center")
+        if row.button("Remove it", key="trk_del_btn"):
+            target = next(m for m in movies if m["id"] == mid)
+            others = [u for u in target["users"] if u != user["display_name"]]
+            if others or user["display_name"] not in target["users"]:
+                _confirm_remove(store, user, target, others)
+            else:
+                _remove_row(store, target)
+        if undo:
+            row.button("↩️ Undo", key="trk_undo_btn", type="primary", on_click=_undo_remove, args=(store,))
+            row.caption("Removed “{}”".format(undo["title"]))
+
+
+def _remove_row(store, target):
+    store.delete_movie(target["id"])
+    st.session_state["trk_undo"] = dict(target)  # full copy: names, dates, checkboxes, notes
+    st.session_state["trk_ver"] = st.session_state.get("trk_ver", 0) + 1
+    st.toast(_blip(target["title"], "Removed from the list", "Tap Undo to put it back"), icon="🗑️")
+    st.rerun()
+
+
+def _undo_remove(store):
+    snap = st.session_state.pop("trk_undo", None)
+    if snap:
+        store.restore_movie(snap)
+        st.session_state["trk_ver"] = st.session_state.get("trk_ver", 0) + 1
+        st.toast(_blip(snap["title"], "Put back on the list"), icon="↩️")
+
+
+@st.dialog("Remove this movie?")
+def _confirm_remove(store, user, target, others):
+    st.write("**{}**".format(target["title"]))
+    if others:
+        st.warning("{} {} added this movie. Removing it takes it off the list for everyone.".format(
+            _names(others), "has" if len(others) == 1 else "have"), icon="👥")
+    if user["display_name"] not in target["users"]:
+        st.caption("You haven't added this one yourself.")
+    with st.container(key="reset_zone_remove"):
+        if st.button("Yes, remove it", width="stretch"):
+            _remove_row(store, target)
+    if st.button("Cancel", width="stretch"):
+        st.rerun()
+
+
+# The tracker's DATE cells are drawn as links; this catches their click and opens the
+# showtimes pop-up on this page instead of a new browser tab.
+_DATE_CLICK_JS = """
+export default function (component) {
+  const { setTriggerValue } = component;
+  window.__amcDateSend = setTriggerValue;
+  if (window.__amcOpenPatched) return;
+  window.__amcOpenPatched = true;
+  const realOpen = window.open;
+  window.open = function (url) {
+    const m = String(url || '').match(/#amc-showtimes=(\\d+)#/);
+    if (m && window.__amcDateSend) { window.__amcDateSend('open', m[1] + ':' + Date.now()); return null; }
+    return realOpen.apply(window, arguments);
+  };
+}
+"""
+_date_click = st.components.v2.component("amc_tracker_date_click", js=_DATE_CLICK_JS, isolate_styles=False)
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _movie_theatres_cached(kind, ids):
+    return get_store().movie_theatres(list(ids))
+
+
+def _show_all_theatres(names):
+    st.session_state["trk_theatres"] = list(names)
+
+
+def _theatre_filter(store, movies):
+    """Theater pills for the tracker. Movies not showing at any picked theater are left off the
+    page entirely (movies with no saved showtimes yet always stay). Returns (movies, picked ids or None)."""
+    tmap = _movie_theatres_cached(store.kind, tuple(sorted(m["amc_movie_id"] for m in movies if m.get("amc_movie_id"))))
+    names = {}
+    for per in tmap.values():
+        names.update(per)
+    if len(names) < 2:
+        return movies, None
+    order = sorted(names, key=lambda t: names[t])
+    known = set(st.session_state.get("trk_theatres_known", []))
+    current = st.session_state.get("trk_theatres", order)
+    # keep the picks, drop theaters that no longer appear, and switch on any new ones
+    st.session_state["trk_theatres"] = [t for t in order if t in current or t not in known]
+    st.session_state["trk_theatres_known"] = order
+    row = st.container(horizontal=True, vertical_alignment="center")
+    picked = row.pills("Theaters", order, selection_mode="multi", key="trk_theatres",
+                       format_func=lambda t: names[t], label_visibility="collapsed")
+    if len(picked or []) < len(order):
+        row.button("Show all", type="tertiary", on_click=_show_all_theatres, args=(order,))
+    if not picked:
+        st.caption("Pick at least one theater.")
+        return [], set()
+    only = set(picked)
+    kept = [m for m in movies if not tmap.get(m.get("amc_movie_id")) or set(tmap[m["amc_movie_id"]]) & only]
+    return kept, (None if only == set(order) else only)
+
+
+def _merged_showtimes(store, movie, only=None):
+    """Showtimes for a tracked movie from all saved runs (newest run wins), limited to its list dates."""
+    keep = {str(d) for d in movie["dates"]}
+    merged, info = {}, {}
+    for r in sorted(store.showtimes(movie["amc_movie_id"]), key=lambda r: str(r["run_at"]), reverse=True):
+        for t in r["meta_theatres"]:
+            info.setdefault(str(t["id"]), t)
+        for tid, th in r["theatres"].items():
+            if only is not None and str(tid) not in only:
+                continue  # theater hidden on the tracker
+            for d, shows in (th.get("dates") or {}).items():
+                if d in keep:
+                    merged.setdefault(tid, {"name": th["name"], "dates": {}})["dates"].setdefault(d, shows)
+    return merged, info
+
+
+@st.dialog("🎟️ Showtimes", width="large")
+def _showtimes_dialog(store, movie, only=None):
+    title = movie["title"]
+    st.markdown("### [{}]({})".format(title, movie["movie_url"]) if movie.get("movie_url") else "### " + title)
+    st.caption(" · ".join(x for x in (compact(movie["dates"], exports.ARCHIVE) or "no dates",
+                                      ", ".join(movie["users"]) or "nobody yet",
+                                      length_label(movie.get("runtime"))) if x))
+    merged, info = _merged_showtimes(store, movie, only)
+    covered = {d for th in merged.values() for d in th["dates"]}
+    other = [d for d in movie["dates"] if str(d) not in covered]
+    if not merged:
+        st.info("No saved showtimes for these dates yet. They come from searches, so they'll appear "
+                "after someone's run includes this movie.")
+    st.html(report.showtimes_panel(merged, info, other))
+
+
+def _date_link(m, header):
+    text = compact(m["dates"], header) if m["dates"] else ""
+    return "https://www.amctheatres.com/#amc-showtimes={}#{}".format(m["id"], text) if text else None
+
+
+def _month_table(store, header, group, ver):
+    df = pd.DataFrame([{
+        "DATE": _date_link(m, header),
+        "MOVIE": "{}#{}".format(m.get("movie_url") or "https://www.amctheatres.com/movies", m["title"]),
+        "LENGTH": length_label(m.get("runtime")),
+        "USER": ", ".join(m["users"]),
+        **{col: (m.get(field) or BLANK) for col, (field, _) in CHOICE_COLS.items()},
+        **{col: bool(m[field]) for col, field in BOOL_COLS.items()},
+        "NOTES": m.get("notes") or "",
+    } for m in group])
+    ed_key = "trk_{}_{}_{}".format(header[0], header[1], ver)
+    # Typed dates are read relative to the row's own first month (matters in Archived).
+    parse_headers = [header if header != exports.ARCHIVE or not m["dates"]
+                     else (m["dates"][0].year, m["dates"][0].month) for m in group]
+    st.data_editor(
+        df, key=ed_key, hide_index=True, width="stretch", num_rows="fixed",
+        disabled=["DATE", "MOVIE", "LENGTH"], column_order=TRACKER_COLUMNS,
+        height=36 * (len(df) + 1) + 4,
+        on_change=_tracker_changed, args=(store, ed_key, [m["id"] for m in group], parse_headers),
+        column_config={
+            "DATE": st.column_config.LinkColumn("DATE", width=140, display_text=r"#amc-showtimes=\d+#(.*)$",
+                                                help="Click to see every showtime"),
+            "MOVIE": st.column_config.LinkColumn("MOVIE", width=190, display_text=r"#(.*)$",
+                                                 help="Opens the movie on AMC"),
+            "LENGTH": st.column_config.TextColumn("LENGTH", width=80, help="Hours:minutes"),
+            "USER": st.column_config.TextColumn("USER", width=110),
+            **{c: st.column_config.SelectboxColumn(c, options=[*opts, BLANK], required=True, width=150,
+                                                   help="Pick one, or the empty choice to leave it blank")
+               for c, (_, opts) in CHOICE_COLS.items()},
+            **{c: st.column_config.CheckboxColumn(c, width=100 if c == "NEEDS ALT" else 128) for c in BOOL_COLS},
+            "NOTES": st.column_config.TextColumn("NOTES", width=210),
+        },
+    )
+
+
+def _movie_card(store, header, m, ver):
+    with st.container(border=True):
+        title = "[{}]({})".format(m["title"], m["movie_url"]) if m.get("movie_url") else m["title"]
+        st.markdown("**{}**".format(title))
+        if m["dates"]:
+            if st.button("📅 {}".format(compact(m["dates"], header)), key="trk_c_{}_dates_{}".format(m["id"], ver),
+                         type="tertiary", help="See every showtime"):
+                _showtimes_dialog(store, m, st.session_state.get("trk_only"))
+        st.markdown('<div class="muted">{}👤 {}</div>'.format(
+            "⏱ {} &nbsp;·&nbsp; ".format(length_label(m.get("runtime"))) if m.get("runtime") else "",
+            ", ".join(m["users"]) or "—"),
+                    unsafe_allow_html=True)
+        for label, (field, opts) in CHOICE_COLS.items():
+            wkey = "trk_c_{}_{}_{}".format(m["id"], field, ver)
+            st.segmented_control(label, opts, default=m.get(field) or None, key=wkey,
+                                 on_change=_card_changed, args=(store, m["id"], field, wkey),
+                                 help="Tap the selected one again to clear it")
+        for label, field in BOOL_COLS.items():
+            wkey = "trk_c_{}_{}_{}".format(m["id"], field, ver)
+            st.checkbox(label, value=bool(m[field]), key=wkey,
+                        on_change=_card_changed, args=(store, m["id"], field, wkey))
+        nkey = "trk_c_{}_notes_{}".format(m["id"], ver)
+        st.text_input("NOTES", value=m.get("notes") or "", key=nkey, placeholder="Notes",
+                      label_visibility="collapsed",
+                      on_change=_card_changed, args=(store, m["id"], "notes", nkey))
+
+
+# ── Settings ──────────────────────────────────────────────────────────────────
+def _load_saved(user):
+    st.session_state["set_zip"] = user.get("zip") or ""
+    st.session_state["set_count"] = int(user["theatre_count"])
+    st.session_state["set_days"] = int(user["days"])
+
+
+def _save_show_times(store, user):
+    try:
+        store.set_show_times(user["slug"], bool(st.session_state["set_show_times"]))
+        st.toast("Saved", icon="✅")
+    except Exception:
+        st.toast("Couldn't save. Has update_3.sql been run in Supabase?", icon="⚠️")
+
+
+def _clear_zip():
+    st.session_state["set_zip"] = ""
+
+
+@st.dialog("Reset everything for this person?")
+def _confirm_reset(store, user):
+    st.write("This permanently deletes **{}**'s last 5 runs and screenshots, forgets which movies "
+             "they've already seen (so everything shows as NEW again), and puts settings back to "
+             "the defaults: no ZIP (the 4 default theaters), 5 theaters, 90 days, showtimes hidden.".format(user["display_name"]))
+    st.caption("The shared tracker isn't touched.")
+    with st.container(key="reset_zone_confirm"):
+        if st.button("Yes, reset {}".format(user["display_name"]), width="stretch"):
+            store.reset_user(user["slug"])
+            for k in [k for k in st.session_state if k.startswith(("set_", "run_"))]:
+                del st.session_state[k]
+            st.session_state.pop("current_run", None)
+            st.session_state["just_reset"] = True
+            st.rerun()
+    if st.button("Cancel", width="stretch"):
+        st.rerun()
+
+
+def settings(store, user):
+    st.title("⚙️ Search settings")
+    if st.session_state.pop("just_reset", False):
+        st.success("Reset done. Everything is back to the defaults.")
+    if "set_zip" not in st.session_state:
+        _load_saved(user)
+
+    z = st.session_state["set_zip"].strip()
+    st.text_input("ZIP code", key="set_zip", max_chars=5,
+                  placeholder="Leave blank for the 4 default theaters")
+    if z:
+        st.button("✖ Remove ZIP (use default theaters)", on_click=_clear_zip)
+    else:
+        st.caption("No ZIP: searches River East 21, Roosevelt Collection 16, NewCity 14 and "
+                   "Village Crossing 18.")
+    st.number_input("Number of theaters", min_value=1, max_value=12, step=1, key="set_count",
+                    disabled=not z, help="Only used when a ZIP is set.")
+    st.number_input("Days to search", min_value=1, max_value=120, step=1, key="set_days")
+    st.caption("Saved defaults: {} · {} days".format(
+        "ZIP {} · {} theaters".format(user["zip"], user["theatre_count"]) if user.get("zip")
+        else "default 4 theaters", user["days"]))
+
+    valid = (not z) or bool(re.fullmatch(r"\d{5}", z))
+    if not valid:
+        st.error("ZIP code should be 5 digits, or leave it blank.")
+
+    c1, c2 = st.columns(2)
+    if c1.button("💾 Save My Defaults", type="primary", width="stretch", disabled=not valid):
+        store.save_prefs(user["slug"], z or None, st.session_state["set_count"], st.session_state["set_days"])
+        st.session_state.pop("current_run", None)  # Home now follows the newly saved setting
+        st.toast("Defaults saved", icon="✅")
+        st.rerun()
+    c2.button("↩️ Restore My Defaults", width="stretch", on_click=_load_saved, args=(user,))
+
+    st.divider()
+    st.caption("Want a one-off search without changing your defaults?")
+    if st.button("▶️ Run with these settings (don't save)", width="stretch", disabled=not valid):
+        if run_search(store, user, z or None, int(st.session_state["set_count"]),
+                      int(st.session_state["set_days"])):
+            st.session_state["goto_home"] = True
+            st.rerun()
+
+    st.divider()
+    st.markdown("**Display**")
+    st.toggle("Show showtimes in the date pop-up", value=bool(user.get("show_times")),
+              key="set_show_times", on_change=_save_show_times, args=(store, user),
+              help="Off: each date shows just the date, like the original report. "
+                   "On: each date also lists its times, which link to AMC tickets.")
+
+    st.divider()
+    st.markdown("**Reset**")
+    st.caption("Deletes {}'s run history and puts every setting back to the defaults.".format(
+        user["display_name"]))
+    with st.container(key="reset_zone"):
+        if st.button("🗑️ Reset {} to defaults".format(user["display_name"]), width="stretch"):
+            _confirm_reset(store, user)
+
+
+# ── History ───────────────────────────────────────────────────────────────────
+def history(store, user):
+    places = _places(store, user["slug"])
+    if not places:
+        st.info("No runs yet. Hit “Run Using My Defaults” on Home.")
+        return
+    phone = _is_phone()
+    bar = st.container(horizontal=True, vertical_alignment="center", key="results_bar_hist")
+    if len(places) > 1:  # each place keeps its own last 5 runs
+        loc = bar.selectbox("Place", places, format_func=location_label, key="hist_place",
+                            label_visibility="collapsed", width=150 if phone else 210)
+    else:
+        loc = places[0]
+    runs = store.list_runs(user["slug"], loc)
+    if phone:  # short labels so the pickers and download menu fit
+        labels = {r["id"]: "{} · {} movies".format(_when(r["run_at"]), r.get("movie_count", 0)) for r in runs}
+    else:
+        labels = {r["id"]: "{}  ·  {} theaters · {} days · {} movies".format(
+            _when(r["run_at"]), r.get("theatre_count"), r.get("days"), r.get("movie_count", 0)) for r in runs}
+    run_id = bar.selectbox("Run", list(labels), format_func=labels.get, key="run_hist_pick_{}".format(loc),
+                           label_visibility="collapsed", width=230 if phone else 420)
+    render_run(store, user, run_id, key="hist", show_shot=True, toolbar=bar)
