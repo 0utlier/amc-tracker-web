@@ -289,11 +289,21 @@ class SupabaseStore:
 
     def showtimes(self, amc_movie_id):
         """Saved showtimes for one movie from everyone's kept runs: [{run_at, meta_theatres, theatres}]."""
-        rows = (self.db.table("run_results").select("theatres, runs(run_at, theatres)")
+        rows = (self.db.table("run_results").select("theatres, runs(run_at, theatres, zip)")
                 .eq("amc_movie_id", amc_movie_id).execute().data)
         return [{"run_at": (r.get("runs") or {}).get("run_at", ""),
+                 "place": location_of((r.get("runs") or {}).get("zip")),
                  "meta_theatres": (r.get("runs") or {}).get("theatres") or [],
                  "theatres": r.get("theatres") or {}} for r in rows]
+
+    def all_places(self):
+        """Every place anyone has a saved run for ('default' and ZIP codes), most recent first."""
+        out = []
+        for r in self.db.table("runs").select("zip, run_at").order("run_at", desc=True).execute().data:
+            loc = location_of(r.get("zip"))
+            if loc not in out:
+                out.append(loc)
+        return out
 
     def get_run(self, run_id):
         meta = self.db.table("runs").select("*").eq("id", run_id).limit(1).execute().data
@@ -528,9 +538,17 @@ class LocalStore:
     def showtimes(self, amc_movie_id):
         data = self._read()
         runs = {r["id"]: r for r in data["runs"]}
-        return [{"run_at": runs[r["run_id"]]["run_at"], "meta_theatres": runs[r["run_id"]].get("theatres") or [],
-                 "theatres": r.get("theatres") or {}}
+        return [{"run_at": runs[r["run_id"]]["run_at"], "place": location_of(runs[r["run_id"]].get("zip")),
+                 "meta_theatres": runs[r["run_id"]].get("theatres") or [], "theatres": r.get("theatres") or {}}
                 for r in data["run_results"] if r.get("amc_movie_id") == amc_movie_id and r["run_id"] in runs]
+
+    def all_places(self):
+        out = []
+        for r in sorted(self._read()["runs"], key=lambda r: r["run_at"], reverse=True):
+            loc = location_of(r.get("zip"))
+            if loc not in out:
+                out.append(loc)
+        return out
 
     def get_run(self, run_id):
         data = self._read()
