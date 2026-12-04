@@ -51,8 +51,9 @@ def tracker_groups(movies, today=None):
 
 
 def sort_tracker(movies):
-    return sorted(movies, key=lambda m: (m["dates"][0] if m["dates"] else to_date("9999-12-31"),
-                                         m["title"].lower()))
+    far = to_date("9999-12-31")
+    return sorted(movies, key=lambda m: (m["dates"][0] if m["dates"] else far, m["dates"][-1] if m["dates"] else far,
+                                         len(m["dates"]), m["title"].lower()))
 
 
 def _tracker_row(m, header):
