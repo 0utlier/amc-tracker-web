@@ -792,7 +792,8 @@ _date_click = st.components.v2.component("amc_tracker_date_click", js=_DATE_CLIC
 
 def _merged_showtimes(store, movie, place=None):
     """Showtimes for a tracked movie from saved runs of one place (newest run wins), limited to its list dates."""
-    keep = {str(d) for d in movie["dates"]}
+    today = _today()
+    keep = {str(d) for d in movie["dates"] if d >= today}  # nothing that has already passed
     merged, info = {}, {}
     for r in sorted(store.showtimes(movie["amc_movie_id"]), key=lambda r: str(r["run_at"]), reverse=True):
         if place and r["place"] != place:
@@ -810,12 +811,13 @@ def _merged_showtimes(store, movie, place=None):
 def _showtimes_dialog(store, movie, place=None):
     title = movie["title"]
     st.markdown("### [{}]({})".format(title, movie["movie_url"]) if movie.get("movie_url") else "### " + title)
-    st.caption(" · ".join(x for x in (compact(movie["dates"], exports.ARCHIVE) or "no dates",
+    upcoming = [d for d in movie["dates"] if d >= _today()]
+    st.caption(" · ".join(x for x in (compact(upcoming, exports.ARCHIVE) or "no upcoming dates",
                                       ", ".join(movie["users"]) or "nobody yet",
                                       length_label(movie.get("runtime"))) if x))
     merged, info = _merged_showtimes(store, movie, place)
     covered = {d for th in merged.values() for d in th["dates"]}
-    other = [d for d in movie["dates"] if str(d) not in covered]
+    other = [d for d in movie["dates"] if d >= _today() and str(d) not in covered]
     if place:
         st.caption("Showtimes from **{}** searches (change it with the dropdown on the tracker)."
                    .format(location_label(place)))

@@ -32,11 +32,14 @@ ARCHIVE = (0, 0)  # "header" for the Archived section: every date shows its mont
 
 def tracker_groups(movies, today=None):
     """
-    [(label, header, rows)] in display order: months (by first date), then "No dates",
+    [(label, header, rows)] in display order: months (by first *upcoming* date), then "No dates",
     then "Archived" — movies whose last date has passed (most recently finished first).
+    Past dates are dropped from upcoming movies (rows are copies; the saved dates are untouched),
+    so a movie showing Nov 26-30, Dec 1-8 reads "4-8" under December once it's Dec 4.
     """
     today = today or date.today()
-    live = [m for m in movies if not m["dates"] or max(m["dates"]) >= today]
+    live = [m if not m["dates"] else {**m, "dates": [d for d in m["dates"] if d >= today]}
+            for m in movies if not m["dates"] or max(m["dates"]) >= today]
     done = sorted((m for m in movies if m["dates"] and max(m["dates"]) < today),
                   key=lambda m: (max(m["dates"]), m["title"].lower()), reverse=True)
     out = []
