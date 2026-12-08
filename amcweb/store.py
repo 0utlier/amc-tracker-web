@@ -39,11 +39,14 @@ BOOL_FIELDS = ("needs_refund", "needs_alternative")
 # Pick-one columns: value is one of the options, or "" for blank
 CHOICE_FIELDS = {"alist_available": ("YES", "NO"), "jonathan_purchased": ("NEEDS Purchase", "x")}
 ROW_FIELDS = (*CHOICE_FIELDS, *BOOL_FIELDS)
-EDITABLE = {"title", "users", "notes", "runtime", *ROW_FIELDS}
+PICK_FIELDS = ("theater", "showtime")  # the theater and showtime someone chose for the movie
+EDITABLE = {"title", "users", "notes", "runtime", *ROW_FIELDS, *PICK_FIELDS}
 
 
 def normalize_row(r):
     """Old data stored the two choice columns as checkboxes: ticked -> YES / x, else blank."""
+    for f in PICK_FIELDS:
+        r[f] = r.get(f) or ""
     for f, opts in CHOICE_FIELDS.items():
         v = r.get(f)
         if v is True:
@@ -144,7 +147,7 @@ class SupabaseStore:
 
     def restore_movie(self, snap):
         """Put back a row removed from the tracker (Undo). Merges if it was re-added meanwhile."""
-        row = {k: snap.get(k) for k in ("amc_movie_id", "title", "users", "notes", "movie_url", *ROW_FIELDS)}
+        row = {k: snap.get(k) for k in ("amc_movie_id", "title", "users", "notes", "movie_url", *ROW_FIELDS, *PICK_FIELDS)}
         existing = []
         if snap.get("amc_movie_id") is not None:
             existing = (self.db.table("movies").select("id, users").eq("amc_movie_id", snap["amc_movie_id"])
@@ -153,7 +156,7 @@ class SupabaseStore:
             movie_id = existing[0]["id"]
             users = list(existing[0]["users"] or [])
             users += [u for u in snap.get("users") or [] if u not in users]
-            self.update_movie(movie_id, {**{k: row[k] for k in ("notes", *ROW_FIELDS)}, "users": users})
+            self.update_movie(movie_id, {**{k: row[k] for k in ("notes", *ROW_FIELDS, *PICK_FIELDS)}, "users": users})
         else:
             movie_id = self.db.table("movies").insert(row).execute().data[0]["id"]
         if snap.get("dates"):
@@ -296,6 +299,13 @@ class SupabaseStore:
                  "meta_theatres": (r.get("runs") or {}).get("theatres") or [],
                  "theatres": r.get("theatres") or {}} for r in rows]
 
+    def all_theatre_names(self):
+        """Full names of every theater in anyone's saved runs."""
+        names = set()
+        for r in self.db.table("runs").select("theatres").execute().data:
+            names.update(t.get("name") for t in (r.get("theatres") or []) if t.get("name"))
+        return sorted(names)
+
     def all_places(self):
         """Every place anyone has a saved run for ('default' and ZIP codes), most recent first."""
         out = []
@@ -391,6 +401,7 @@ class LocalStore:
                     "id": data["next_id"], "amc_movie_id": movie["amc_movie_id"],
                     "title": movie["title"], "users": [user_name],
                     **{f: False for f in BOOL_FIELDS}, **{f: "" for f in CHOICE_FIELDS},
+                    **{f: "" for f in PICK_FIELDS},
                     "notes": movie_note(movie),
                     "movie_url": movie.get("movie_url"), "dates": [],
                 }
@@ -418,7 +429,7 @@ class LocalStore:
             data = self._read()
             row = next((m for m in data["movies"] if m["amc_movie_id"] == snap.get("amc_movie_id")), None)
             if row is None:
-                row = {k: snap.get(k) for k in ("amc_movie_id", "title", "users", "notes", "movie_url", *ROW_FIELDS)}
+                row = {k: snap.get(k) for k in ("amc_movie_id", "title", "users", "notes", "movie_url", *ROW_FIELDS, *PICK_FIELDS)}
                 row["id"] = data["next_id"]
                 data["next_id"] += 1
                 row["dates"] = []
@@ -541,6 +552,10 @@ class LocalStore:
         return [{"run_at": runs[r["run_id"]]["run_at"], "place": location_of(runs[r["run_id"]].get("zip")),
                  "meta_theatres": runs[r["run_id"]].get("theatres") or [], "theatres": r.get("theatres") or {}}
                 for r in data["run_results"] if r.get("amc_movie_id") == amc_movie_id and r["run_id"] in runs]
+
+    def all_theatre_names(self):
+        return sorted({t.get("name") for r in self._read()["runs"] for t in (r.get("theatres") or [])
+                       if t.get("name")})
 
     def all_places(self):
         out = []
