@@ -129,6 +129,8 @@ create index if not exists run_results_run on run_results (run_id);
 
 alter table users add column if not exists show_times boolean not null default false;  -- update 3
 alter table movies add column if not exists runtime int;  -- update 7: movie length in minutes
+alter table movies add column if not exists theater  text not null default '';  -- update 8: chosen theater (e.g. NewCity)
+alter table movies add column if not exists showtime text not null default '';  -- update 8: chosen showtime (e.g. Sat Dec 12 · 7:20 PM · T17)
 
 -- Card details for the HTML-style report (added in update 2)
 alter table run_results add column if not exists poster  text;
