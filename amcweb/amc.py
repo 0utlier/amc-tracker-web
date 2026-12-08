@@ -198,6 +198,7 @@ def build_results(theatres, dates, collected) -> dict:
                 "formats": fmts,
                 "url": st.get("purchaseUrl") or st.get("movieUrl") or "",
                 "sold_out": bool(st.get("isSoldOut")),
+                "aud": st.get("auditorium"),  # auditorium (screen) number, shown as T20
             })
 
     out = []

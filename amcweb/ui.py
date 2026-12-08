@@ -690,7 +690,7 @@ def tracker(store, user):
         mid = int(click.open.split(":")[0])
         hit = next((m for m in movies if m["id"] == mid), None)
         if hit:
-            _showtimes_dialog(store, hit, st.session_state.get("trk_place"))
+            _showtimes_dialog(store, hit, st.session_state.get("trk_place"), click.open)
 
     for label, key, group in exports.tracker_groups(movies, today):
         archived = key == exports.ARCHIVE
@@ -808,14 +808,19 @@ def _merged_showtimes(store, movie, place=None):
 
 
 @st.dialog("🎟️ Showtimes", width="large")
-def _showtimes_dialog(store, movie, place=None):
+def _showtimes_dialog(store, movie, place=None, opened=""):
     title = movie["title"]
     st.markdown("### [{}]({})".format(title, movie["movie_url"]) if movie.get("movie_url") else "### " + title)
     upcoming = [d for d in movie["dates"] if d >= _today()]
-    st.caption(" · ".join(x for x in (compact(upcoming, exports.ARCHIVE) or "no upcoming dates",
-                                      ", ".join(movie["users"]) or "nobody yet",
-                                      length_label(movie.get("runtime"))) if x))
     merged, info = _merged_showtimes(store, movie, place)
+    line = st.container(horizontal=True, vertical_alignment="center", horizontal_alignment="distribute")
+    line.caption(" · ".join(x for x in (compact(upcoming, exports.ARCHIVE) or "no upcoming dates",
+                                        ", ".join(movie["users"]) or "nobody yet",
+                                        length_label(movie.get("runtime"))) if x))
+    show_aud = False
+    if report.has_auditoriums(merged):
+        # a fresh key for every opening, so it always starts switched off
+        show_aud = line.toggle("Show theater numbers", value=False, key="aud_{}_{}".format(movie["id"], opened))
     covered = {d for th in merged.values() for d in th["dates"]}
     other = [d for d in movie["dates"] if d >= _today() and str(d) not in covered]
     if place:
@@ -824,7 +829,7 @@ def _showtimes_dialog(store, movie, place=None):
     if not merged:
         st.info("No saved showtimes for these dates from {} yet. They'll appear after a search "
                 "there includes this movie.".format(location_label(place) if place else "any search"))
-    st.html(report.showtimes_panel(merged, info, other))
+    st.html(report.showtimes_panel(merged, info, other, show_aud=show_aud))
 
 
 def _date_link(m, header):
@@ -874,7 +879,8 @@ def _movie_card(store, header, m, ver):
         if m["dates"]:
             if st.button("📅 {}".format(compact(m["dates"], header)), key="trk_c_{}_dates_{}".format(m["id"], ver),
                          type="tertiary", help="See every showtime"):
-                _showtimes_dialog(store, m, st.session_state.get("trk_place"))
+                st.session_state["trk_opened"] = st.session_state.get("trk_opened", 0) + 1
+                _showtimes_dialog(store, m, st.session_state.get("trk_place"), st.session_state["trk_opened"])
         st.markdown('<div class="muted">{}👤 {}</div>'.format(
             "⏱ {} &nbsp;·&nbsp; ".format(length_label(m.get("runtime"))) if m.get("runtime") else "",
             ", ".join(m["users"]) or "—"),

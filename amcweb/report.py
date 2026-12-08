@@ -126,6 +126,8 @@ CSS = """
 .amcr .date-chip a.dlink{text-decoration:underline;text-decoration-color:rgba(255,255,255,.25);
   text-underline-offset:3px}
 .amcr .date-chip a.dlink:hover{color:#fff;text-decoration-color:currentColor}
+.amcr .aud{font-size:.86em;color:#b5b5c4;opacity:.85;margin-left:3px;font-weight:500;
+  letter-spacing:.02em;white-space:nowrap}
 .amcr .date-chip .t{font-size:.66rem;color:var(--muted)}
 .amcr .date-chip .t a{text-decoration:underline;text-decoration-color:rgba(255,255,255,.2)}
 .amcr .date-chip .t a:hover{color:var(--text)}
@@ -235,9 +237,11 @@ def poster_thumb(url: str) -> str:
     return url
 
 
-def _theatre_sections(theatres, theatre_info, show_times):
+def _theatre_sections(theatres, theatre_info, show_times, show_aud=False):
     """Per theatre: coloured name, then a chip per date (date links to that day's AMC
-    showtimes page; times, when shown, link to tickets)."""
+    showtimes page; times, when shown, link to tickets). show_aud adds theater numbers
+    (T20): once beside the date when every showing that day is in the same one, otherwise
+    after each time."""
     sections = []
     for tid, th in sorted(theatres.items(), key=lambda x: x[1]["name"]):
         info = theatre_info.get(tid, {})
@@ -247,13 +251,23 @@ def _theatre_sections(theatres, theatre_info, show_times):
         chips = []
         for d, shows in sorted(th["dates"].items()):
             has_imax = any("IMAX" in (s.get("formats") or []) for s in shows)
-            times = ", ".join(
-                '<a href="{}" target="_blank" rel="noopener">{}</a>'.format(_e(s["url"]), _e(s["time"]))
-                if s.get("url") else _e(s["time"]) for s in shows)
+            auds = {s.get("aud") for s in shows}
+            day_aud = next(iter(auds)) if show_aud and len(auds) == 1 and None not in auds else None
+            per_time = show_aud and day_aud is None
+
+            def _one(s):
+                t = ('<a href="{}" target="_blank" rel="noopener">{}</a>'.format(_e(s["url"]), _e(s["time"]))
+                     if s.get("url") else _e(s["time"]))
+                if per_time and s.get("aud") is not None:
+                    t += '<span class="aud">T{}</span>'.format(_e(s["aud"]))
+                return t
+            times = ", ".join(_one(s) for s in shows)
             label = _fmt_date(d)
             if info.get("url"):
                 label = '<a class="dlink" href="{}/showtimes?date={}" target="_blank" rel="noopener">{}</a>'.format(
                     _e(info["url"]), _e(str(d)[:10]), label)
+            if day_aud is not None:
+                label += '<span class="aud">T{}</span>'.format(_e(day_aud))
             chips.append('<div class="date-chip"><div class="d">{}{}</div>{}</div>'.format(
                 label, " " + _badge("IMAX") if has_imax else "",
                 '<div class="t">{}</div>'.format(times) if show_times else ""))
@@ -492,9 +506,14 @@ def render_frame_page(user_name, meta, movies, when_text=None, show_times=False)
     ).format(frag, JS, FRAME_JS)
 
 
-def showtimes_panel(theatres, theatre_info, other_dates=()) -> str:
+def has_auditoriums(theatres) -> bool:
+    return any(s.get("aud") is not None for th in theatres.values()
+               for shows in (th.get("dates") or {}).values() for s in shows)
+
+
+def showtimes_panel(theatres, theatre_info, other_dates=(), show_aud=False) -> str:
     """The pop-up content for a movie on the shared list: every theatre, date and time."""
-    secs = _theatre_sections(theatres, theatre_info, show_times=True)
+    secs = _theatre_sections(theatres, theatre_info, show_times=True, show_aud=show_aud)
     if other_dates:
         chips = "".join('<div class="date-chip"><div class="d">{}</div></div>'.format(_fmt_date(d))
                         for d in sorted(other_dates))
