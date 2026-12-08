@@ -11,7 +11,7 @@ import streamlit as st
 from . import amc, exports, report, snapshot
 from .store import location_label, location_of, short_theatre
 from .config import secret, truthy
-from .datefmt import compact, friday_weeks, length_label, month_label, parse, to_date
+from .datefmt import compact, friday_week_ranges, length_label, month_label, parse, showtime_date, to_date
 
 SECTIONS = ["Home", "Tracker", "Settings", "History"]
 DEFAULT_SLUGS = ["amc-river-east-21", "amc-roosevelt-collection-16",
@@ -53,6 +53,8 @@ CSS = """
   color: #00d4a8; margin: 1.6rem 0 .4rem; border-bottom: 1px solid rgba(255,255,255,.08);
   padding-bottom: .3rem; }
 .month-h .weeks { color: #a9a9b2; }  /* same grey as the table's column titles */
+.month-h .wk-n { font-weight: 800; }
+.month-h .wk-n.over { color: #e6ff00; text-shadow: 0 0 6px rgba(230, 255, 0, .75); }  /* neon yellow */
 .month-h.archived { color: #c5c5d4; margin-top: 2.6rem; }
 .muted { color: #c5c5d4; font-size: .85rem; }
 .pill { display: inline-block; font-size: .68rem; font-weight: 700; padding: 1px 7px;
@@ -352,6 +354,22 @@ def _refresh_tracker_dates(store, run_movies):
             store.add_dates(t["id"], sorted(new))
             changed += 1
     return changed
+
+
+BATTERY = ["#22c55e", "#a3e635", "#facc15", "#fb923c", "#ef4444"]  # 0 green ... 4 red
+
+
+def _weeks_with_counts(key, picked):
+    """'27-3 [3], 4-10 [2], …' — how many showtimes on the list fall in each Friday-Thursday week."""
+    parts = []
+    for a, b in friday_week_ranges(*key):
+        n = sum(1 for d in picked if a <= d <= b)
+        if n >= 5:
+            num = '<span class="wk-n over">{}!</span>'.format(n)
+        else:
+            num = '<span class="wk-n" style="color:{}">{}</span>'.format(BATTERY[n], n)
+        parts.append("{}-{} [{}]".format(a.day, b.day, num))
+    return ", ".join(parts)
 
 
 def _today():
@@ -693,13 +711,23 @@ def tracker(store, user):
 
     ver = st.session_state.get("trk_ver", 0)
     click = _date_click(key="trk_date_click", on_open_change=lambda: None)
-    if click and click.open:
+    then_pick = st.session_state.pop("trk_then_pick", None)  # "Save & select showtime" was pressed
+    if then_pick:
+        hit = next((m for m in movies if m["id"] == then_pick), None)
+        if hit:
+            _pick_dialog(store, hit, "after-theater-{}".format(ver))
+    elif click and click.open:
         kind, mid = click.open.split(":")[:2]
         hit = next((m for m in movies if m["id"] == int(mid)), None)
         if hit and kind == "pick":
             _pick_dialog(store, hit, click.open)
+        elif hit and kind == "theater":
+            _theater_dialog(store, hit, click.open)
         elif hit:
             _showtimes_dialog(store, hit, st.session_state.get("trk_place"), click.open)
+
+    # showtimes chosen on the list, by date — counted per A-List week beside each month
+    picked = [d for d in (showtime_date(m.get("showtime"), today) for m in all_movies) if d]
 
     for label, key, group in exports.tracker_groups(movies, today):
         archived = key == exports.ARCHIVE
@@ -707,7 +735,7 @@ def tracker(store, user):
             st.markdown('<div class="month-h archived">🗄️ Archived · {} movie{} whose last date has passed</div>'
                         .format(len(group), "" if len(group) == 1 else "s"), unsafe_allow_html=True)
         else:
-            weeks = ' <span class="weeks">({})</span>'.format(friday_weeks(*key)) if key[0] != 9999 else ""
+            weeks = ' <span class="weeks">({})</span>'.format(_weeks_with_counts(key, picked)) if key[0] != 9999 else ""
             st.markdown('<div class="month-h">{}{}</div>'.format(label, weeks), unsafe_allow_html=True)
         if view == "Table":
             _month_table(store, key, group, ver)
@@ -790,7 +818,7 @@ export default function (component) {
   window.__amcOpenPatched = true;
   const realOpen = window.open;
   window.open = function (url) {
-    const m = String(url || '').match(/#amc-(showtimes|pick)=(\\d+)#/);
+    const m = String(url || '').match(/#amc-(showtimes|pick|theater)=(\\d+)#/);
     if (m && window.__amcDateSend) { window.__amcDateSend('open', m[1] + ':' + m[2] + ':' + Date.now()); return null; }
     return realOpen.apply(window, arguments);
   };
@@ -852,6 +880,54 @@ def _theater_options():
         return _theater_options_cached(get_store().kind)
     except Exception:
         return []
+
+
+def _theater_link(m):
+    return "https://www.amctheatres.com/#amc-theater={}#{}".format(m["id"], m.get("theater") or "Choose…")
+
+
+def _movie_theaters(store, movie):
+    """Short names of theaters with upcoming saved showtimes for this movie (from any search)."""
+    today, names = _today(), set()
+    for r in store.showtimes(movie["amc_movie_id"]):
+        for th in r["theatres"].values():
+            if any(to_date(d) >= today for d in (th.get("dates") or {})):
+                names.add(short_theatre(th.get("name", "")))
+    return sorted(n for n in names if n)
+
+
+def _save_theater(store, movie, theater):
+    fields = {"theater": theater}
+    if theater != movie.get("theater"):
+        fields["showtime"] = ""  # the old time belonged to the old theater
+    store.update_movie(movie["id"], fields)
+    st.session_state["trk_ver"] = st.session_state.get("trk_ver", 0) + 1
+
+
+@st.dialog("🏢 Choose a theater")
+def _theater_dialog(store, movie, opened=""):
+    st.markdown("**{}**".format(movie["title"]))
+    names = _movie_theaters(store, movie)
+    if not names:
+        st.info("No saved upcoming showtimes for this movie yet, so there are no theaters to pick. "
+                "They come from searches.")
+        return
+    st.caption("Theaters showing it (from saved searches)")
+    current = movie.get("theater")
+    choice = st.radio("Theater", names, index=names.index(current) if current in names else None,
+                      key="theater_{}_{}".format(movie["id"], opened), label_visibility="collapsed")
+    row = st.container(horizontal=True)
+    if row.button("Save", type="primary", disabled=not choice):
+        _save_theater(store, movie, choice)
+        st.toast(_blip(movie["title"], "Theater set", choice), icon="🏢")
+        st.rerun()
+    if row.button("Save & select showtime", disabled=not choice):
+        _save_theater(store, movie, choice)
+        st.session_state["trk_then_pick"] = movie["id"]  # open the showtime picker next
+        st.rerun()
+    if current and st.button("Clear theater", type="tertiary"):
+        _save_theater(store, movie, "")
+        st.rerun()
 
 
 def _pick_link(m):
@@ -936,7 +1012,7 @@ def _month_table(store, header, group, ver):
         "DATE": _date_link(m, header),
         "MOVIE": "{}#{}".format(m.get("movie_url") or "https://www.amctheatres.com/movies", m["title"]),
         "LENGTH": length_label(m.get("runtime")),
-        "THEATER": m.get("theater") or BLANK,
+        "THEATER": _theater_link(m),
         "SHOWTIME": _pick_link(m),
         "USER": ", ".join(m["users"]),
         **{col: (m.get(field) or BLANK) for col, (field, _) in CHOICE_COLS.items()},
@@ -949,7 +1025,7 @@ def _month_table(store, header, group, ver):
                      else (m["dates"][0].year, m["dates"][0].month) for m in group]
     st.data_editor(
         df, key=ed_key, hide_index=True, width="stretch", num_rows="fixed",
-        disabled=["DATE", "MOVIE", "LENGTH", "SHOWTIME"], column_order=TRACKER_COLUMNS,
+        disabled=["DATE", "MOVIE", "LENGTH", "THEATER", "SHOWTIME"], column_order=TRACKER_COLUMNS,
         height=36 * (len(df) + 1) + 4,
         on_change=_tracker_changed, args=(store, ed_key, [m["id"] for m in group], parse_headers),
         column_config={
@@ -958,9 +1034,8 @@ def _month_table(store, header, group, ver):
             "MOVIE": st.column_config.LinkColumn("MOVIE", width=190, display_text=r"#(.*)$",
                                                  help="Opens the movie on AMC"),
             "LENGTH": st.column_config.TextColumn("LENGTH", width=80, help="Hours:minutes"),
-            "THEATER": st.column_config.SelectboxColumn("THEATER", options=[*_theater_options(), BLANK],
-                                                        required=True, width=130,
-                                                        help="Pick the theater; then click SHOWTIME to choose a time"),
+            "THEATER": st.column_config.LinkColumn("THEATER", width=130, display_text=r"#amc-theater=\d+#(.*)$",
+                                                   help="Click to choose a theater showing this movie"),
             "SHOWTIME": st.column_config.LinkColumn("SHOWTIME", width=200, display_text=r"#amc-pick=\d+#(.*)$",
                                                     help="Click to choose a showtime at the row's theater"),
             "USER": st.column_config.TextColumn("USER", width=110),
@@ -986,11 +1061,10 @@ def _movie_card(store, header, m, ver):
             "⏱ {} &nbsp;·&nbsp; ".format(length_label(m.get("runtime"))) if m.get("runtime") else "",
             ", ".join(m["users"]) or "—"),
                     unsafe_allow_html=True)
-        tkey = "trk_c_{}_theater_{}".format(m["id"], ver)
-        topts = ["", *_theater_options()]
-        st.selectbox("THEATER", topts, index=topts.index(m.get("theater")) if m.get("theater") in topts else 0,
-                     key=tkey, format_func=lambda v: v or "— pick a theater —",
-                     on_change=_card_theater, args=(store, m["id"], tkey))
+        if st.button("🏢 {}".format(m.get("theater") or "Choose a theater"),
+                     key="trk_c_{}_theater_{}".format(m["id"], ver), type="tertiary"):
+            st.session_state["trk_opened"] = st.session_state.get("trk_opened", 0) + 1
+            _theater_dialog(store, m, st.session_state["trk_opened"])
         if m.get("theater"):
             if st.button("🕒 {}".format(m.get("showtime") or "Choose a showtime"),
                          key="trk_c_{}_pick_{}".format(m["id"], ver), type="tertiary"):

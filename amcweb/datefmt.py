@@ -122,17 +122,43 @@ def length_label(minutes) -> str:
     return "{}:{:02d}".format(minutes // 60, minutes % 60) if minutes > 0 else ""
 
 
-def friday_weeks(y: int, m: int) -> str:
-    """A-List weeks (Friday to Thursday) touching a month, e.g. Dec 2026 ->
-    '27-3, 4-10, 11-17, 18-24, 25-31' (the first and last weeks spill into the next months)."""
+def friday_week_ranges(y: int, m: int) -> list[tuple[date, date]]:
+    """A-List weeks (Friday to Thursday) touching a month, as (friday, thursday) pairs;
+    the first and last weeks spill into the neighbouring months."""
     first = date(y, m, 1)
     last = date(y + (m == 12), m % 12 + 1, 1) - timedelta(days=1)
     start = first - timedelta(days=(first.weekday() - 4) % 7)  # the Friday on or before the 1st
-    weeks = []
+    out = []
     while start <= last:
-        weeks.append("{}-{}".format(start.day, (start + timedelta(days=6)).day))
+        out.append((start, start + timedelta(days=6)))
         start += timedelta(days=7)
-    return ", ".join(weeks)
+    return out
+
+
+def friday_weeks(y: int, m: int) -> str:
+    """e.g. Dec 2026 -> '27-3, 4-10, 11-17, 18-24, 25-31'."""
+    return ", ".join("{}-{}".format(a.day, b.day) for a, b in friday_week_ranges(y, m))
+
+
+def showtime_date(label, today=None):
+    """The date in a saved SHOWTIME like 'Tue Dec 8 · 7:20 PM · T18' (the year is the one that
+    puts it nearest today). None if it can't be read."""
+    m = re.match(r"\s*[A-Za-z]{3}\s+([A-Za-z]{3})\s+(\d{1,2})\b", label or "")
+    if not m:
+        return None
+    mon = _MONTH_LOOKUP.get(m.group(1).lower())
+    if not mon:
+        return None
+    today = today or date.today()
+    best = None
+    for y in (today.year - 1, today.year, today.year + 1):
+        try:
+            d = date(y, mon, int(m.group(2)))
+        except ValueError:
+            continue
+        if best is None or abs((d - today).days) < abs((best - today).days):
+            best = d
+    return best
 
 
 def month_label(y: int, m: int) -> str:
