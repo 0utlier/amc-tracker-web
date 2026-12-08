@@ -11,7 +11,7 @@ import streamlit as st
 from . import amc, exports, report, snapshot
 from .store import location_label, location_of, short_theatre
 from .config import secret, truthy
-from .datefmt import compact, friday_week_ranges, length_label, month_label, parse, showtime_date, to_date
+from .datefmt import compact, copy_line, friday_week_ranges, length_label, month_label, parse, showtime_date, to_date
 
 SECTIONS = ["Home", "Tracker", "Settings", "History"]
 DEFAULT_SLUGS = ["amc-river-east-21", "amc-roosevelt-collection-16",
@@ -988,7 +988,9 @@ def _theater_showtimes(store, movie, theater):
                     label = "{} · {}{}{}".format(to_date(d).strftime("%a %b %-d"), s["time"],
                                                  " · T{}".format(s["aud"]) if s.get("aud") is not None else "",
                                                  "".join(" " + p for p in prem))
-                    out.append((label, d, s.get("sort") or _time_key(s["time"]), s.get("url")))
+                    out.append((label, d, s.get("sort") or _time_key(s["time"]), s.get("url"),
+                                {"theater": th.get("name", theater), "time": s["time"], "aud": s.get("aud"),
+                                 "premium": prem[0] if prem else None}))
     out.sort(key=lambda x: (x[1], x[2]))
     return out
 
@@ -1030,6 +1032,10 @@ def _pick_dialog(store, movie, opened=""):
                           key="pick_{}_{}".format(movie["id"], opened), label_visibility="collapsed",
                           format_func=_style_showtime)
         url = next((s[3] for s in shows if s[0] == choice), None)
+        info = next((s[4] for s in shows if s[0] == choice), None)
+        if info:  # a ready-to-paste line; the copy button is at the right end of the box
+            st.code(copy_line(movie["title"], info["theater"], info["time"], movie.get("runtime"),
+                              info["aud"], info["premium"]), language=None, wrap_lines=True)
         row = st.container(horizontal=True)
         if row.button("Save", type="primary", disabled=not choice):
             store.update_movie(movie["id"], {"showtime": choice})

@@ -161,5 +161,46 @@ def showtime_date(label, today=None):
     return best
 
 
+_SKIP = {"the", "a", "an"}
+
+
+def split_title(title):
+    """('Spider-Man', 'Brand New Day') for 'Spider-Man: Brand New Day'. The first part is the
+    first two words, not counting the/a/an; hyphenated words count each piece; a colon ends it."""
+    head, rest = (title.split(":", 1) + [""])[:2] if ":" in title else (title, "")
+    words, taken, count = head.split(), [], 0
+    for i, w in enumerate(words):
+        if count >= 2:
+            rest = " ".join(words[i:] + ([rest.strip()] if rest.strip() else []))
+            break
+        taken.append(w)
+        if w.lower() not in _SKIP:
+            count += len([p for p in w.split("-") if p])
+    else:
+        rest = rest.strip()
+    return " ".join(taken), rest.strip()
+
+
+def copy_line(title, theater_full, time_text, runtime=None, aud=None, premium=None):
+    """'Spider-Man [T12] (2h32m) Brand New Day at AMC River East 21 8:30pm-11:27pm'.
+    premium ('IMAX'/'DOLBY') replaces the theater number. The range ends at start + length + 25 min."""
+    from datetime import datetime as _dt
+    first, rest = split_title(title)
+    tag = "[{}]".format(premium) if premium else ("[T{}]".format(aud) if aud is not None else "")
+    length = ""
+    if runtime:
+        length = "({}h{:02d}m)".format(int(runtime) // 60, int(runtime) % 60)
+    try:
+        start = _dt.strptime(time_text.strip(), "%I:%M %p")
+        fmt = lambda t: t.strftime("%-I:%M%p").lower()
+        when = fmt(start)
+        if runtime:
+            when += "-" + fmt(start + timedelta(minutes=int(runtime) + 25))
+    except ValueError:
+        when = time_text
+    parts = [first, tag, length, rest, "at", theater_full, when]
+    return " ".join(p for p in parts if p)
+
+
 def month_label(y: int, m: int) -> str:
     return "{} {}".format(calendar.month_name[m], y)
