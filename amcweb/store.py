@@ -63,10 +63,12 @@ def short_theatre(name: str) -> str:
     return n or name
 
 
-def auto_note(is_imax: bool, theatre_count: int, theatre_name: str = "") -> str:
+def auto_note(is_imax: bool, theatre_count: int, theatre_name: str = "", is_dolby: bool = False) -> str:
     parts = []
     if is_imax:
         parts.append("IMAX")
+    if is_dolby:
+        parts.append("DOLBY")
     if theatre_count == 1:
         parts.append("ONLY {}".format(short_theatre(theatre_name)) if theatre_name else "Only one theater")
     return "; ".join(parts)
@@ -75,7 +77,8 @@ def auto_note(is_imax: bool, theatre_count: int, theatre_name: str = "") -> str:
 def movie_note(movie) -> str:
     theatres = list((movie.get("theatres") or {}).values())
     only = theatres[0]["name"] if len(theatres) == 1 else ""
-    return auto_note(bool(movie.get("is_imax")), int(movie.get("theatre_count") or 0), only)
+    return auto_note(bool(movie.get("is_imax")), int(movie.get("theatre_count") or 0), only,
+                     "Dolby" in (movie.get("formats") or []))
 
 
 def _now_iso():

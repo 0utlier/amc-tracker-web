@@ -359,10 +359,13 @@ def _refresh_tracker_dates(store, run_movies):
 BATTERY = ["#22c55e", "#a3e635", "#facc15", "#fb923c", "#ef4444"]  # 0 green ... 4 red
 
 
-def _weeks_with_counts(key, picked):
-    """'27-3 [3], 4-10 [2], …' — how many showtimes on the list fall in each Friday-Thursday week."""
+def _weeks_with_counts(key, picked, today):
+    """'4-10 [2], 11-17 [0], …' — how many showtimes on the list fall in each Friday-Thursday week.
+    Weeks that are over (their Thursday has passed) are left off."""
     parts = []
     for a, b in friday_week_ranges(*key):
+        if b < today:
+            continue
         n = sum(1 for d in picked if a <= d <= b)
         if n >= 5:
             num = '<span class="wk-n over">{}!</span>'.format(n)
@@ -735,7 +738,8 @@ def tracker(store, user):
             st.markdown('<div class="month-h archived">🗄️ Archived · {} movie{} whose last date has passed</div>'
                         .format(len(group), "" if len(group) == 1 else "s"), unsafe_allow_html=True)
         else:
-            weeks = ' <span class="weeks">({})</span>'.format(_weeks_with_counts(key, picked)) if key[0] != 9999 else ""
+            wk = _weeks_with_counts(key, picked, today) if key[0] != 9999 else ""
+            weeks = ' <span class="weeks">({})</span>'.format(wk) if wk else ""
             st.markdown('<div class="month-h">{}{}</div>'.format(label, weeks), unsafe_allow_html=True)
         if view == "Table":
             _month_table(store, key, group, ver)
@@ -889,14 +893,32 @@ def _theater_link(m):
 def _movie_theaters(store, movie, place=None):
     """Short names of theaters with upcoming saved showtimes for this movie, from searches of
     one place (the tracker's dropdown: default theaters or a ZIP) — same set as the DATE pop-up."""
-    today, names = _today(), set()
+    return sorted(n for n in _movie_theater_formats(store, movie, place) if n)
+
+
+def _movie_theater_formats(store, movie, place=None):
+    """{short theater name: {'IMAX', 'Dolby'…}} for theaters with upcoming showtimes (one place)."""
+    today, out = _today(), {}
     for r in store.showtimes(movie["amc_movie_id"]):
         if place and r["place"] != place:
             continue
         for th in r["theatres"].values():
-            if any(to_date(d) >= today for d in (th.get("dates") or {})):
-                names.add(short_theatre(th.get("name", "")))
-    return sorted(n for n in names if n)
+            upcoming = [shows for d, shows in (th.get("dates") or {}).items() if to_date(d) >= today]
+            if upcoming:
+                fm = out.setdefault(short_theatre(th.get("name", "")), set())
+                fm.update(f for shows in upcoming for s in shows for f in (s.get("formats") or [])
+                          if f in ("IMAX", "Dolby"))
+    return out
+
+
+def _fmt_marks(formats):
+    """Markdown badges for pick lists: IMAX on dark, DOLBY on blue."""
+    marks = []
+    if "IMAX" in formats:
+        marks.append(":gray-background[***IMAX***]")
+    if "Dolby" in formats:
+        marks.append(":blue-background[***DOLBY***]")
+    return " ".join(marks)
 
 
 def _save_theater(store, movie, theater):
@@ -911,7 +933,8 @@ def _save_theater(store, movie, theater):
 def _theater_dialog(store, movie, opened=""):
     st.markdown("**{}**".format(movie["title"]))
     place = st.session_state.get("trk_place")
-    names = _movie_theaters(store, movie, place)
+    tfmts = _movie_theater_formats(store, movie, place)
+    names = sorted(n for n in tfmts if n)
     where = location_label(place) if place else "saved searches"
     if not names:
         st.info("No saved upcoming showtimes for this movie from {} yet, so there are no theaters to pick. "
@@ -920,7 +943,8 @@ def _theater_dialog(store, movie, opened=""):
     st.caption("Theaters showing it in **{}** searches (change it with the dropdown on the tracker)".format(where))
     current = movie.get("theater")
     choice = st.radio("Theater", names, index=names.index(current) if current in names else None,
-                      key="theater_{}_{}".format(movie["id"], opened), label_visibility="collapsed")
+                      key="theater_{}_{}".format(movie["id"], opened), label_visibility="collapsed",
+                      format_func=lambda n: "{} {}".format(n, _fmt_marks(tfmts.get(n, ()))).strip())
     row = st.container(horizontal=True)
     if row.button("Save", type="primary", disabled=not choice):
         _save_theater(store, movie, choice)
@@ -960,10 +984,22 @@ def _theater_showtimes(store, movie, theater):
                     if (d, s["time"]) in seen:
                         continue
                     seen.add((d, s["time"]))
-                    label = "{} · {}{}".format(to_date(d).strftime("%a %b %-d"), s["time"],
-                                               " · T{}".format(s["aud"]) if s.get("aud") is not None else "")
+                    prem = [f.upper() for f in ("IMAX", "Dolby") if f in (s.get("formats") or [])]
+                    label = "{} · {}{}{}".format(to_date(d).strftime("%a %b %-d"), s["time"],
+                                                 " · T{}".format(s["aud"]) if s.get("aud") is not None else "",
+                                                 "".join(" " + p for p in prem))
                     out.append((label, d, s.get("sort") or _time_key(s["time"]), s.get("url")))
     out.sort(key=lambda x: (x[1], x[2]))
+    return out
+
+
+def _style_showtime(label):
+    """'Tue Dec 8 · 7:20 PM · T2 IMAX' -> the same with IMAX/DOLBY drawn as badges."""
+    out = label
+    if out.endswith(" DOLBY"):
+        out = out[:-6] + " :blue-background[***DOLBY***]"
+    if " IMAX" in out:
+        out = out.replace(" IMAX", " :gray-background[***IMAX***]", 1)
     return out
 
 
@@ -991,7 +1027,8 @@ def _pick_dialog(store, movie, opened=""):
         labels = [s[0] for s in shows]
         current = movie.get("showtime")
         choice = st.radio("Showtime", labels, index=labels.index(current) if current in labels else None,
-                          key="pick_{}_{}".format(movie["id"], opened), label_visibility="collapsed")
+                          key="pick_{}_{}".format(movie["id"], opened), label_visibility="collapsed",
+                          format_func=_style_showtime)
         url = next((s[3] for s in shows if s[0] == choice), None)
         row = st.container(horizontal=True)
         if row.button("Save", type="primary", disabled=not choice):

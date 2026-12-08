@@ -148,10 +148,11 @@ def run_xlsx(user_name, meta, movies, png: bytes | None) -> bytes:
         ws.cell(r, 1).font = Font(bold=True)
 
     ws2 = wb.create_sheet("Movies")
-    ws2.append(["MOVIE", "DATES", "THEATERS", "IMAX", "FORMATS", "ALL DATES", "AMC LINK"])
+    ws2.append(["MOVIE", "DATES", "THEATERS", "IMAX", "DOLBY", "FORMATS", "ALL DATES", "AMC LINK"])
     _style_header(ws2)
     for m in movies:
         ws2.append([m["title"], compact(m["dates"]), m.get("theatre_count"), _yn(m.get("is_imax")),
+                    _yn("Dolby" in (m.get("formats") or [])),
                     ", ".join(m.get("formats") or []), " ".join(map(str, m["dates"])),
                     m.get("movie_url") or ""])
     for col, w in zip("ABCDEFG", (38, 26, 10, 7, 20, 40, 50)):

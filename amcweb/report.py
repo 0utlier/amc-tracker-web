@@ -13,7 +13,7 @@ from datetime import datetime
 
 from .datefmt import length_label, to_date
 
-FMT_LABEL = {"IMAX": "IMAX", "Dolby": "DOLBY CINEMA", "ScreenX": "ScreenX", "4DX": "4DX",
+FMT_LABEL = {"IMAX": "IMAX", "Dolby": "DOLBY", "ScreenX": "ScreenX", "4DX": "4DX",
              "PLF": "PLF", "Laser": "LASER", "Prime": "PRIME", "Dine-In": "DINE-IN", "70mm": "70MM"}
 FMT_CSS = {"IMAX": "imax", "Dolby": "dolby", "ScreenX": "screenx", "4DX": "4dx", "PLF": "plf",
            "Laser": "laser", "Prime": "prime", "Dine-In": "dinein", "70mm": "70mm"}
@@ -79,7 +79,7 @@ CSS = """
 .amcr .dates-btn:hover{color:var(--text)}
 .amcr .fmt{display:inline-block;font-weight:700;border-radius:4px;letter-spacing:.06em;font-size:.58rem;padding:2px 5px}
 .amcr .f-imax{background:#000;color:#fff;font-style:italic;letter-spacing:.12em}
-.amcr .f-dolby{background:#000;color:#fff}
+.amcr .f-dolby{background:#1d4ed8;color:#fff;font-style:italic;letter-spacing:.12em}
 .amcr .f-screenx{background:#1a0550;color:#c8b8ff}
 .amcr .f-4dx{background:#c0310a;color:#fff}
 .amcr .f-plf{background:#0a3060;color:#afd4ff}
@@ -199,6 +199,14 @@ def _badge(fmt):
     return '<span class="fmt f-{}">{}</span>'.format(FMT_CSS.get(fmt, "imax"), _e(FMT_LABEL.get(fmt, fmt)))
 
 
+PREMIUM = ("IMAX", "Dolby")  # the formats we flag with a badge
+
+
+def premium_badges(formats) -> str:
+    """' IMAX DOLBY' badges for whichever premium formats are in the set ('' if none)."""
+    return "".join(" " + _badge(f) for f in PREMIUM if f in formats)
+
+
 def _fmt_date(d):
     try:
         return to_date(d).strftime("%a %b %-d")
@@ -250,7 +258,7 @@ def _theatre_sections(theatres, theatre_info, show_times, show_aud=False):
         dist = " · {:.1f} mi".format(miles) if miles is not None else ""
         chips = []
         for d, shows in sorted(th["dates"].items()):
-            has_imax = any("IMAX" in (s.get("formats") or []) for s in shows)
+            day_fmts = premium_badges({f for s in shows for f in (s.get("formats") or [])})
             auds = {s.get("aud") for s in shows}
             day_aud = next(iter(auds)) if show_aud and len(auds) == 1 and None not in auds else None
             per_time = show_aud and day_aud is None
@@ -269,7 +277,7 @@ def _theatre_sections(theatres, theatre_info, show_times, show_aud=False):
             if day_aud is not None:
                 label += '<span class="aud">T{}</span>'.format(_e(day_aud))
             chips.append('<div class="date-chip"><div class="d">{}{}</div>{}</div>'.format(
-                label, " " + _badge("IMAX") if has_imax else "",
+                label, day_fmts,
                 '<div class="t">{}</div>'.format(times) if show_times else ""))
         sections.append(
             '<div class="modal-theatre"><div class="modal-theatre-label" style="color:{c}">'
@@ -306,7 +314,8 @@ def _card_and_modal(prefix, m, theatre_info, is_new, show_times=False, interacti
         '<span class="tdot" style="background:{}" title="{}"></span>'.format(
             theatre_info.get(tid, {}).get("color", "#888"), _e(th["name"]))
         for tid, th in theatres.items())
-    imax = '<div class="card-formats">{}</div>'.format(_badge("IMAX")) if m.get("is_imax") else ""
+    fmts = set(m.get("formats") or []) | ({"IMAX"} if m.get("is_imax") else set())
+    imax = '<div class="card-formats">{}</div>'.format(premium_badges(fmts).strip()) if premium_badges(fmts) else ""
     total_dates = len(m.get("dates") or [])
     tc = len(theatres)
     first = to_date(m["dates"][0]).strftime("%Y-%m-%d") if m.get("dates") else ""

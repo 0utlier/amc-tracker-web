@@ -78,11 +78,15 @@ def render(user_name: str, meta: dict, movies: list[dict], tz: str | None = None
         y += 34
         for m in group:
             d.rounded_rectangle((PAD, y, W - PAD, y + ROW - 8), radius=10, fill=SURFACE)
-            badge_w = 0
-            if m.get("is_imax"):
-                badge_w = 64
-                d.rounded_rectangle((W - PAD - 76, y + 10, W - PAD - 12, y + 30), radius=4, fill="#000")
-                d.text((W - PAD - 66, y + 13), "IMAX", font=f_badge, fill="#fff")
+            badge_w, x_right = 0, W - PAD - 12
+            fmts = set(m.get("formats") or []) | ({"IMAX"} if m.get("is_imax") else set())
+            for name, fill in (("DOLBY", "#1d4ed8"), ("IMAX", "#000")):
+                if (name == "DOLBY" and "Dolby" in fmts) or (name == "IMAX" and "IMAX" in fmts):
+                    w = 70 if name == "DOLBY" else 64
+                    d.rounded_rectangle((x_right - w, y + 10, x_right, y + 30), radius=4, fill=fill)
+                    d.text((x_right - w + 10, y + 13), name, font=f_badge, fill="#fff")
+                    x_right -= w + 6
+                    badge_w += w + 6
             d.text((PAD + 14, y + 7), _fit(d, m["title"], f_title, W - 2 * PAD - 40 - badge_w),
                    font=f_title, fill=TEXT)
             tc = m.get("theatre_count", 0)
