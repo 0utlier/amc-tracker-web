@@ -883,13 +883,16 @@ def _theater_options():
 
 
 def _theater_link(m):
-    return "https://www.amctheatres.com/#amc-theater={}#{}".format(m["id"], m.get("theater") or "Choose…")
+    return "https://www.amctheatres.com/#amc-theater={}#{}".format(m["id"], m.get("theater") or "—")
 
 
-def _movie_theaters(store, movie):
-    """Short names of theaters with upcoming saved showtimes for this movie (from any search)."""
+def _movie_theaters(store, movie, place=None):
+    """Short names of theaters with upcoming saved showtimes for this movie, from searches of
+    one place (the tracker's dropdown: default theaters or a ZIP) — same set as the DATE pop-up."""
     today, names = _today(), set()
     for r in store.showtimes(movie["amc_movie_id"]):
+        if place and r["place"] != place:
+            continue
         for th in r["theatres"].values():
             if any(to_date(d) >= today for d in (th.get("dates") or {})):
                 names.add(short_theatre(th.get("name", "")))
@@ -907,12 +910,14 @@ def _save_theater(store, movie, theater):
 @st.dialog("🏢 Choose a theater")
 def _theater_dialog(store, movie, opened=""):
     st.markdown("**{}**".format(movie["title"]))
-    names = _movie_theaters(store, movie)
+    place = st.session_state.get("trk_place")
+    names = _movie_theaters(store, movie, place)
+    where = location_label(place) if place else "saved searches"
     if not names:
-        st.info("No saved upcoming showtimes for this movie yet, so there are no theaters to pick. "
-                "They come from searches.")
+        st.info("No saved upcoming showtimes for this movie from {} yet, so there are no theaters to pick. "
+                "Change the dropdown on the tracker to see another search's theaters.".format(where))
         return
-    st.caption("Theaters showing it (from saved searches)")
+    st.caption("Theaters showing it in **{}** searches (change it with the dropdown on the tracker)".format(where))
     current = movie.get("theater")
     choice = st.radio("Theater", names, index=names.index(current) if current in names else None,
                       key="theater_{}_{}".format(movie["id"], opened), label_visibility="collapsed")
