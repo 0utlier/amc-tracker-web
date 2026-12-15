@@ -22,7 +22,7 @@ on conflict (slug) do nothing;
 -- ── Shared tracker: one consolidated row per movie ──────────────────────────
 create table if not exists movies (
     id                 bigserial primary key,
-    amc_movie_id       bigint unique,             -- AMC's id; this is what prevents duplicates
+    amc_movie_id       bigint,                    -- AMC's id (one main row per movie; see below)
     title              text not null,
     users              text[] not null default '{}',
     alist_available    text not null default '',     -- YES / NO / blank
@@ -62,9 +62,16 @@ create table if not exists movie_dates (
     primary key (movie_id, show_date)
 );
 
+-- Extra showings (update 9): an extra row for a second showtime points at the movie's
+-- main row; deleting the main row deletes its extras. One MAIN row per AMC movie.
+alter table movies add column if not exists dupe_of bigint references movies(id) on delete cascade;
+alter table movies drop constraint if exists movies_amc_movie_id_key;
+create unique index if not exists movies_one_main_row on movies (amc_movie_id) where dupe_of is null;
+
 -- Atomic add-or-merge. Two people adding the same movie at the same moment
 -- still end up with one row: the unique amc_movie_id + ON CONFLICT handles it.
 drop function if exists add_movie_to_tracker(bigint, text, text, date[], boolean, int, text);
+drop function if exists add_movie_to_tracker(bigint, text, text, date[], text, text);
 create or replace function add_movie_to_tracker(
     p_amc_movie_id  bigint,
     p_title         text,
@@ -79,7 +86,7 @@ declare
 begin
     insert into movies (amc_movie_id, title, users, notes, movie_url)
     values (p_amc_movie_id, p_title, array[p_user], coalesce(p_note, ''), p_movie_url)
-    on conflict (amc_movie_id) do update
+    on conflict (amc_movie_id) where dupe_of is null do update
         set users = case
                         when p_user = any (movies.users) then movies.users
                         else array_append(movies.users, p_user)
