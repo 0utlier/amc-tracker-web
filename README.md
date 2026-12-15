@@ -39,15 +39,16 @@ dots, a theater filter, and a date pop-up for each movie.
 
 ### Places (default theaters vs. ZIP codes)
 Each place you search is its own track: **Default theaters** (River East 21, Roosevelt
-Collection 16, NewCity 14, Village Crossing 18) or any ZIP code.
+Collection 16, NewCity 14) or any ZIP code. Village Crossing 18 was dropped from the
+defaults in December 2026 (`update_9.sql` removed it from saved default runs).
 
 - **NEW badges** only compare against earlier runs of the same place.
 - **History** keeps the **last 5 runs per place**.
 - Switch places with the dropdown on Home or History.
 
 ### Tracker (the shared list)
-Columns: **DATE · MOVIE · LENGTH · USER · A-List Available · Jonathan Purchased ·
-NEEDS REFUND · NEEDS ALTERNATIVE · NOTES**, grouped by month, with **Archived** at the bottom.
+Columns: **DATE · MOVIE · LENGTH · THEATER · SHOWTIME · USER · A-List AVAIL · NEEDS ALT ·
+NEEDS REFUND · + · NOTES**, grouped by month, with **Archived** at the bottom.
 
 - **DATE:** click it to see every theater, date and showtime in a pop-up. Times link to tickets.
 - **MOVIE:** links to the movie on AMC. **LENGTH** shows as `1:52`.
@@ -58,6 +59,11 @@ NEEDS REFUND · NEEDS ALTERNATIVE · NOTES**, grouped by month, with **Archived*
 - **Automatic notes:** `IMAX`, `ONLY NewCity` (the one theater showing it), or both.
 - **Dates update themselves:** every run adds newly found show dates to movies already on
   the list. Nothing is removed automatically.
+- **＋ (extra showings):** click **＋** to add another row for the same movie, for a second
+  theater/showtime. It copies everything except THEATER and SHOWTIME, opens the theater
+  picker, and sits right under the movie. Extra rows show **－**; clicking it removes just
+  that row (Undo is in **🗑️ Remove a movie**). Extras share the movie's dates, and removing
+  the movie removes its extras too.
 - **Archived:** the day after a movie's last date, it moves to the Archived section.
 - **Table** view is the default; **Cards** is easier to tap on a phone. Edits save automatically.
 - **✏️ Edit a movie's dates:** type dates like `Nov 16-19, 26-30, Dec 1-3`.
@@ -111,7 +117,7 @@ skips it, create `.streamlit/config.toml` by hand with **Add file → Create new
 - **Updating code:** upload the changed files to GitHub and commit. If something new
   doesn't show up, **share.streamlit.io → ⋮ → Reboot**, then refresh with **⌘ Shift R**.
 - **Database updates:** the `supabase/update_N.sql` files are changes made since the first
-  version. The live database already has them through `update_7.sql`. A new copy doesn't
+  version. The live database already has them through `update_9.sql`. A new copy doesn't
   need them, because `schema.sql` includes them all.
 - **Adding a person:** in the SQL Editor, run
   ```sql
@@ -123,8 +129,8 @@ skips it, create `.streamlit/config.toml` by hand with **Add file → Create new
   Secrets.
 
 ## Good to know
-- **Search time:** a search checks every theater on every day. 90 days × 4 theaters is
-  360 lookups, roughly 1–3 minutes. Keep the page open until it finishes.
+- **Search time:** a search checks every theater on every day. 90 days × 3 theaters is
+  270 lookups, roughly 1–3 minutes. Keep the page open until it finishes.
 - **Free hosting sleeps:** after a while with no visitors, the first visit takes a moment
   to wake the site up.
 - **AMC app links:** links go to amctheatres.com. On iPhone they open in the AMC app only
