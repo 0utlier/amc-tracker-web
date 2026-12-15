@@ -14,8 +14,7 @@ from .config import secret, truthy
 from .datefmt import compact, copy_line, friday_week_ranges, length_label, month_label, parse, showtime_date, to_date
 
 SECTIONS = ["Home", "Tracker", "Settings", "History"]
-DEFAULT_SLUGS = ["amc-river-east-21", "amc-roosevelt-collection-16",
-                 "amc-newcity-14", "amc-village-crossing-18"]
+DEFAULT_SLUGS = ["amc-river-east-21", "amc-roosevelt-collection-16", "amc-newcity-14"]
 
 
 def default_slugs():
@@ -31,8 +30,9 @@ BOOL_COLS = {
     "NEEDS ALT": "needs_alternative",
 }
 
+EXTRA_COL = "+"  # add another showing (main row) / remove this extra showing (extra row)
 TRACKER_COLUMNS = ["DATE", "MOVIE", "LENGTH", "THEATER", "SHOWTIME", "USER", "A-List AVAIL", "NEEDS ALT",
-                   "NEEDS REFUND", "NOTES"]
+                   "NEEDS REFUND", EXTRA_COL, "NOTES"]
 
 CSS = """
 <style>
@@ -349,6 +349,8 @@ def _refresh_tracker_dates(store, run_movies):
     found = {m.get("amc_movie_id"): {to_date(d) for d in m["dates"]} for m in run_movies}
     changed = 0
     for t in store.list_tracker():
+        if t.get("dupe_of"):
+            continue  # extra showings share their movie's dates
         new = found.get(t["amc_movie_id"], set()) - set(t["dates"])
         if new:
             store.add_dates(t["id"], sorted(new))
@@ -505,8 +507,8 @@ def home(store, user):
                 user["theatre_count"] if user.get("zip") else len(default_slugs()),
                 user["days"]), unsafe_allow_html=True)
     if not user.get("zip"):
-        st.caption("No ZIP set, so searches use the default theaters: River East, Roosevelt Collection, "
-                   "NewCity and Village Crossing.")
+        st.caption("No ZIP set, so searches use the default theaters: River East, Roosevelt Collection "
+                   "and NewCity.")
 
     if st.button("▶️  Run Using My Defaults", type="primary", width="stretch"):
         if run_search(store, user, user.get("zip"), user["theatre_count"], user["days"]):
@@ -601,7 +603,7 @@ def render_run(store, user, run_id, key, show_shot=True, toolbar=None):
             if show_shot:
                 st.image(png, width="stretch")
 
-    tracked = {str(t["amc_movie_id"]): list(t["users"]) for t in store.list_tracker()}
+    tracked = {str(t["amc_movie_id"]): list(t["users"]) for t in store.list_tracker() if not t.get("dupe_of")}
     phone = _is_phone()
     html = _report_html(user["display_name"], run_id, show_times, when, phone, meta, movies)
     res = (_inline_component if phone else _report_component)(
@@ -708,21 +710,30 @@ def tracker(store, user):
         if undo:  # removed the last one: still offer Undo
             row = st.container(horizontal=True, vertical_alignment="center")
             row.button("↩️ Undo", key="trk_undo_btn", type="primary", on_click=_undo_remove, args=(store,))
-            row.caption("Removed “{}”".format(undo["title"]))
+            row.caption(_undo_label(undo))
         return
     st.caption("Edits save automatically. Click a movie's dates to see every showtime.")
 
     ver = st.session_state.get("trk_ver", 0)
     click = _date_click(key="trk_date_click", on_open_change=lambda: None)
     then_pick = st.session_state.pop("trk_then_pick", None)  # "Save & select showtime" was pressed
-    if then_pick:
+    then_theater = st.session_state.pop("trk_then_theater", None)  # a new extra showing was just added
+    if then_theater:
+        hit = next((m for m in movies if m["id"] == then_theater), None)
+        if hit:
+            _theater_dialog(store, hit, "new-extra-{}".format(ver))
+    elif then_pick:
         hit = next((m for m in movies if m["id"] == then_pick), None)
         if hit:
             _pick_dialog(store, hit, "after-theater-{}".format(ver))
     elif click and click.open:
         kind, mid = click.open.split(":")[:2]
         hit = next((m for m in movies if m["id"] == int(mid)), None)
-        if hit and kind == "pick":
+        if hit and kind == "dup":
+            _add_extra(store, hit)
+        elif hit and kind == "undup":
+            _remove_extra(store, hit)
+        elif hit and kind == "pick":
             _pick_dialog(store, hit, click.open)
         elif hit and kind == "theater":
             _theater_dialog(store, hit, click.open)
@@ -749,7 +760,7 @@ def tracker(store, user):
 
     undo = st.session_state.get("trk_undo")
     with st.expander("✏️ Edit a movie's dates"):
-        opts = {m["id"]: m["title"] for m in all_movies}
+        opts = {m["id"]: m["title"] for m in all_movies if not m.get("dupe_of")}
         eid = st.selectbox("Movie", list(opts), format_func=opts.get, key="trk_edit_pick")
         em = next(m for m in all_movies if m["id"] == eid)
         etext = st.text_input("Dates", value=compact(em["dates"], exports.ARCHIVE),
@@ -766,11 +777,13 @@ def tracker(store, user):
                 st.error("Couldn't read those dates: {}".format(e))
 
     with st.expander("🗑️ Remove a movie from the tracker", expanded=bool(undo)):
-        options = {m["id"]: "{} ({})".format(m["title"], compact(m["dates"])) for m in movies}
+        options = {m["id"]: "{} ({})".format(m["title"], compact(m["dates"])) for m in movies
+                   if not m.get("dupe_of")}
         mid = st.selectbox("Movie", list(options), format_func=options.get, key="trk_del_pick")
         row = st.container(horizontal=True, vertical_alignment="center")
         if row.button("Remove it", key="trk_del_btn"):
             target = next(m for m in movies if m["id"] == mid)
+            target = {**target, "extras": [dict(m) for m in all_movies if m.get("dupe_of") == mid]}
             others = [u for u in target["users"] if u != user["display_name"]]
             if others or user["display_name"] not in target["users"]:
                 _confirm_remove(store, user, target, others)
@@ -778,21 +791,56 @@ def tracker(store, user):
                 _remove_row(store, target)
         if undo:
             row.button("↩️ Undo", key="trk_undo_btn", type="primary", on_click=_undo_remove, args=(store,))
-            row.caption("Removed “{}”".format(undo["title"]))
+            row.caption(_undo_label(undo))
+
+
+def _add_extra(store, movie):
+    new_id = store.add_extra(movie["id"])
+    st.session_state["trk_ver"] = st.session_state.get("trk_ver", 0) + 1
+    if new_id:
+        st.session_state["trk_then_theater"] = new_id  # go straight to picking its theater
+        st.toast(_blip(movie["title"], "Extra showing added", "Pick its theater and showtime"), icon="➕")
+    st.rerun()
+
+
+def _remove_extra(store, extra):
+    store.delete_movie(extra["id"])
+    st.session_state["trk_undo"] = dict(extra)
+    st.session_state["trk_ver"] = st.session_state.get("trk_ver", 0) + 1
+    when = " · ".join(x for x in (extra.get("theater"), extra.get("showtime")) if x)
+    st.toast(_blip(extra["title"], "Extra showing removed", when), icon="➖")
+    st.rerun()
 
 
 def _remove_row(store, target):
-    store.delete_movie(target["id"])
-    st.session_state["trk_undo"] = dict(target)  # full copy: names, dates, checkboxes, notes
+    store.delete_movie(target["id"])  # its extra showings go with it
+    st.session_state["trk_undo"] = dict(target)  # full copy: names, dates, checkboxes, notes, extras
     st.session_state["trk_ver"] = st.session_state.get("trk_ver", 0) + 1
     st.toast(_blip(target["title"], "Removed from the list", "Tap Undo to put it back"), icon="🗑️")
     st.rerun()
 
 
+def _undo_label(snap):
+    if snap.get("dupe_of"):
+        return "Removed an extra showing of “{}”".format(snap["title"])
+    return "Removed “{}”".format(snap["title"])
+
+
 def _undo_remove(store):
     snap = st.session_state.pop("trk_undo", None)
-    if snap:
-        store.restore_movie(snap)
+    keep = ("users", "notes", "runtime", "theater", "showtime", "alist_available", "jonathan_purchased",
+            "needs_refund", "needs_alternative")
+    if snap and snap.get("dupe_of"):  # one extra showing
+        if store.add_extra(snap["dupe_of"], {k: snap.get(k) for k in keep}) is None:
+            st.toast("Couldn't put it back: its movie is no longer on the list", icon="⚠️")
+            return
+        st.session_state["trk_ver"] = st.session_state.get("trk_ver", 0) + 1
+        st.toast(_blip(snap["title"], "Extra showing put back"), icon="↩️")
+    elif snap:
+        new_id = store.restore_movie(snap)
+        for x in snap.get("extras") or []:
+            if new_id:
+                store.add_extra(new_id, {k: x.get(k) for k in keep})
         st.session_state["trk_ver"] = st.session_state.get("trk_ver", 0) + 1
         st.toast(_blip(snap["title"], "Put back on the list"), icon="↩️")
 
@@ -805,6 +853,9 @@ def _confirm_remove(store, user, target, others):
             _names(others), "has" if len(others) == 1 else "have"), icon="👥")
     if user["display_name"] not in target["users"]:
         st.caption("You haven't added this one yourself.")
+    n = len(target.get("extras") or [])
+    if n:
+        st.caption("Its {} extra showing{} will be removed too.".format(n, "" if n == 1 else "s"))
     with st.container(key="reset_zone_remove"):
         if st.button("Yes, remove it", width="stretch"):
             _remove_row(store, target)
@@ -822,7 +873,7 @@ export default function (component) {
   window.__amcOpenPatched = true;
   const realOpen = window.open;
   window.open = function (url) {
-    const m = String(url || '').match(/#amc-(showtimes|pick|theater)=(\\d+)#/);
+    const m = String(url || '').match(/#amc-(showtimes|pick|theater|dup|undup)=(\\d+)#/);
     if (m && window.__amcDateSend) { window.__amcDateSend('open', m[1] + ':' + m[2] + ':' + Date.now()); return null; }
     return realOpen.apply(window, arguments);
   };
@@ -1055,6 +1106,12 @@ def _date_link(m, header):
     return "https://www.amctheatres.com/#amc-showtimes={}#{}".format(m["id"], text) if text else None
 
 
+def _extra_link(m):
+    if m.get("dupe_of"):
+        return "https://www.amctheatres.com/#amc-undup={}#－".format(m["id"])
+    return "https://www.amctheatres.com/#amc-dup={}#＋".format(m["id"])
+
+
 def _month_table(store, header, group, ver):
     df = pd.DataFrame([{
         "DATE": _date_link(m, header),
@@ -1065,6 +1122,7 @@ def _month_table(store, header, group, ver):
         "USER": ", ".join(m["users"]),
         **{col: (m.get(field) or BLANK) for col, (field, _) in CHOICE_COLS.items()},
         **{col: bool(m[field]) for col, field in BOOL_COLS.items()},
+        EXTRA_COL: _extra_link(m),
         "NOTES": m.get("notes") or "",
     } for m in group])
     ed_key = "trk_{}_{}_{}".format(header[0], header[1], ver)
@@ -1073,7 +1131,7 @@ def _month_table(store, header, group, ver):
                      else (m["dates"][0].year, m["dates"][0].month) for m in group]
     st.data_editor(
         df, key=ed_key, hide_index=True, width="stretch", num_rows="fixed",
-        disabled=["DATE", "MOVIE", "LENGTH", "THEATER", "SHOWTIME"], column_order=TRACKER_COLUMNS,
+        disabled=["DATE", "MOVIE", "LENGTH", "THEATER", "SHOWTIME", EXTRA_COL], column_order=TRACKER_COLUMNS,
         height=36 * (len(df) + 1) + 4,
         on_change=_tracker_changed, args=(store, ed_key, [m["id"] for m in group], parse_headers),
         column_config={
@@ -1091,6 +1149,10 @@ def _month_table(store, header, group, ver):
                                                    help="Pick one, or the empty choice to leave it blank")
                for c, (_, opts) in CHOICE_COLS.items()},
             **{c: st.column_config.CheckboxColumn(c, width=100 if c == "NEEDS ALT" else 128) for c in BOOL_COLS},
+            EXTRA_COL: st.column_config.LinkColumn(EXTRA_COL, width=40, display_text=r"#amc-(?:un)?dup=\d+#(.*)$",
+                                                   help="＋ adds another showing of this movie (a row of its "
+                                                        "own for another theater/showtime). － removes that "
+                                                        "extra showing."),
             "NOTES": st.column_config.TextColumn("NOTES", width=210),
         },
     )
@@ -1131,6 +1193,12 @@ def _movie_card(store, header, m, ver):
         st.text_input("NOTES", value=m.get("notes") or "", key=nkey, placeholder="Notes",
                       label_visibility="collapsed",
                       on_change=_card_changed, args=(store, m["id"], "notes", nkey))
+        if m.get("dupe_of"):
+            if st.button("－ Remove this extra showing", key="trk_c_{}_undup_{}".format(m["id"], ver),
+                         type="tertiary"):
+                _remove_extra(store, m)
+        elif st.button("＋ Add another showing", key="trk_c_{}_dup_{}".format(m["id"], ver), type="tertiary"):
+            _add_extra(store, m)
 
 
 # ── Settings ──────────────────────────────────────────────────────────────────
@@ -1156,7 +1224,7 @@ def _clear_zip():
 def _confirm_reset(store, user):
     st.write("This permanently deletes **{}**'s last 5 runs and screenshots, forgets which movies "
              "they've already seen (so everything shows as NEW again), and puts settings back to "
-             "the defaults: no ZIP (the 4 default theaters), 5 theaters, 90 days, showtimes hidden.".format(user["display_name"]))
+             "the defaults: no ZIP (the 3 default theaters), 5 theaters, 90 days, showtimes hidden.".format(user["display_name"]))
     st.caption("The shared tracker isn't touched.")
     with st.container(key="reset_zone_confirm"):
         if st.button("Yes, reset {}".format(user["display_name"]), width="stretch"):
@@ -1179,12 +1247,11 @@ def settings(store, user):
 
     z = st.session_state["set_zip"].strip()
     st.text_input("ZIP code", key="set_zip", max_chars=5,
-                  placeholder="Leave blank for the 4 default theaters")
+                  placeholder="Leave blank for the 3 default theaters")
     if z:
         st.button("✖ Remove ZIP (use default theaters)", on_click=_clear_zip)
     else:
-        st.caption("No ZIP: searches River East 21, Roosevelt Collection 16, NewCity 14 and "
-                   "Village Crossing 18.")
+        st.caption("No ZIP: searches River East 21, Roosevelt Collection 16 and NewCity 14.")
     st.number_input("Number of theaters", min_value=1, max_value=12, step=1, key="set_count",
                     disabled=not z, help="Only used when a ZIP is set.")
     st.number_input("Days to search", min_value=1, max_value=120, step=1, key="set_days")

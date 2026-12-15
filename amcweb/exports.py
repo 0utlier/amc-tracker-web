@@ -40,8 +40,9 @@ def tracker_groups(movies, today=None):
     today = today or date.today()
     live = [m if not m["dates"] else {**m, "dates": [d for d in m["dates"] if d >= today]}
             for m in movies if not m["dates"] or max(m["dates"]) >= today]
-    done = sorted((m for m in movies if m["dates"] and max(m["dates"]) < today),
+    done = sorted((m for m in movies if m["dates"] and max(m["dates"]) < today and not _is_extra(m, movies)),
                   key=lambda m: (max(m["dates"]), m["title"].lower()), reverse=True)
+    done = _with_extras(done, [m for m in movies if m["dates"] and max(m["dates"]) < today])
     out = []
     for key, group in groupby(sort_tracker(live), key=month_key):
         out.append((month_label(*key) if key[0] != 9999 else "No dates", key, list(group)))
@@ -50,10 +51,30 @@ def tracker_groups(movies, today=None):
     return out
 
 
+def _is_extra(m, movies):
+    """An extra showing whose main row is in this list."""
+    return bool(m.get("dupe_of")) and any(x.get("id") == m["dupe_of"] for x in movies)
+
+
+def _with_extras(mains, movies):
+    """Each movie followed by its extra showings (oldest extra first)."""
+    extras = {}
+    for m in movies:
+        if _is_extra(m, movies):
+            extras.setdefault(m["dupe_of"], []).append(m)
+    out = []
+    for m in mains:
+        out.append(m)
+        out.extend(sorted(extras.get(m.get("id"), []), key=lambda x: x["id"]))
+    return out
+
+
 def sort_tracker(movies):
     far = to_date("9999-12-31")
-    return sorted(movies, key=lambda m: (m["dates"][0] if m["dates"] else far, m["dates"][-1] if m["dates"] else far,
-                                         len(m["dates"]), m["title"].lower()))
+    mains = sorted((m for m in movies if not _is_extra(m, movies)),
+                   key=lambda m: (m["dates"][0] if m["dates"] else far, m["dates"][-1] if m["dates"] else far,
+                                  len(m["dates"]), m["title"].lower()))
+    return _with_extras(mains, movies)
 
 
 def _tracker_row(m, header):
@@ -94,6 +115,8 @@ def tracker_xlsx(movies, today=None) -> bytes:
     ws2.append(["MOVIE", "DATE", "USER", "AMC link"])
     _style_header(ws2)
     for m in sort_tracker(movies):
+        if m.get("dupe_of"):
+            continue  # an extra showing has the same dates as its movie
         for d in m["dates"]:
             ws2.append([m["title"], d, ", ".join(m["users"]), m.get("movie_url") or ""])
     for col, w in zip("ABCD", (38, 14, 22, 50)):

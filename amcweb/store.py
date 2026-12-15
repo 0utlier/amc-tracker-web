@@ -21,7 +21,7 @@ KEEP_RUNS = 5  # per person, per place searched
 
 
 def location_of(zip_code) -> str:
-    """Each place searched is its own track: a ZIP code, or 'default' for the 4 default theaters."""
+    """Each place searched is its own track: a ZIP code, or 'default' for the default theaters."""
     return str(zip_code).strip() if zip_code else "default"
 
 
@@ -41,12 +41,25 @@ CHOICE_FIELDS = {"alist_available": ("YES", "NO"), "jonathan_purchased": ("NEEDS
 ROW_FIELDS = (*CHOICE_FIELDS, *BOOL_FIELDS)
 PICK_FIELDS = ("theater", "showtime")  # the theater and showtime someone chose for the movie
 EDITABLE = {"title", "users", "notes", "runtime", *ROW_FIELDS, *PICK_FIELDS}
+# An extra showing copies everything from the movie's main row except THEATER and SHOWTIME.
+EXTRA_COPY = ("amc_movie_id", "title", "users", "notes", "movie_url", "runtime", *ROW_FIELDS)
+
+
+def share_dates(rows):
+    """Extra showings use their main row's dates (they don't keep their own)."""
+    by_id = {r["id"]: r for r in rows}
+    for r in rows:
+        main = by_id.get(r.get("dupe_of"))
+        if main is not None:
+            r["dates"] = list(main["dates"])
+    return rows
 
 
 def normalize_row(r):
     """Old data stored the two choice columns as checkboxes: ticked -> YES / x, else blank."""
     for f in PICK_FIELDS:
         r[f] = r.get(f) or ""
+    r["dupe_of"] = r.get("dupe_of") or None
     for f, opts in CHOICE_FIELDS.items():
         v = r.get(f)
         if v is True:
@@ -113,7 +126,7 @@ class SupabaseStore:
             r["dates"] = sorted(to_date(d["show_date"]) for d in r.pop("movie_dates", []) or [])
             r["users"] = r.get("users") or []
             normalize_row(r)
-        return rows
+        return share_dates(rows)
 
     def add_to_tracker(self, user_name, movie):
         self.db.rpc("add_movie_to_tracker", {
@@ -140,7 +153,23 @@ class SupabaseStore:
                 ).execute()
 
     def delete_movie(self, movie_id):
-        self.db.table("movies").delete().eq("id", movie_id).execute()
+        self.db.table("movies").delete().eq("id", movie_id).execute()  # its extra showings go with it
+
+    def add_extra(self, movie_id, fields=None):
+        """Another row for the same movie (another theater/showtime). Returns the new row's id."""
+        rows = self.db.table("movies").select("*").eq("id", movie_id).limit(1).execute().data
+        if not rows:
+            return None
+        main = rows[0]
+        if main.get("dupe_of"):  # asked from an extra: hang it off the main row
+            rows = self.db.table("movies").select("*").eq("id", main["dupe_of"]).limit(1).execute().data
+            if not rows:
+                return None
+            main = rows[0]
+        row = {k: main.get(k) for k in EXTRA_COPY}
+        row.update({"theater": "", "showtime": "", "dupe_of": main["id"]})
+        row.update({k: v for k, v in (fields or {}).items() if k in EDITABLE})
+        return self.db.table("movies").insert(row).execute().data[0]["id"]
 
     def add_dates(self, movie_id, dates):
         """Add show dates to a tracker row (keeps the ones it already has)."""
@@ -154,7 +183,7 @@ class SupabaseStore:
         existing = []
         if snap.get("amc_movie_id") is not None:
             existing = (self.db.table("movies").select("id, users").eq("amc_movie_id", snap["amc_movie_id"])
-                        .execute().data)
+                        .is_("dupe_of", "null").execute().data)
         if existing:
             movie_id = existing[0]["id"]
             users = list(existing[0]["users"] or [])
@@ -166,9 +195,10 @@ class SupabaseStore:
             self.db.table("movie_dates").upsert(
                 [{"movie_id": movie_id, "show_date": str(d)} for d in snap["dates"]],
                 on_conflict="movie_id,show_date", ignore_duplicates=True).execute()
+        return movie_id
 
     def remove_from_tracker(self, user_name, amc_movie_id):
-        """Undo an add: take this person off the movie; drop the row if nobody's left."""
+        """Undo an add: take this person off the movie (and its extra showings); drop rows nobody's left on."""
         rows = self.db.table("movies").select("id, users").eq("amc_movie_id", amc_movie_id).execute().data
         for r in rows:
             left = [u for u in (r.get("users") or []) if u != user_name]
@@ -393,12 +423,13 @@ class LocalStore:
         for r in rows:
             r["dates"] = sorted(to_date(d) for d in r["dates"])
             normalize_row(r)
-        return rows
+        return share_dates(rows)
 
     def add_to_tracker(self, user_name, movie):
         with self._lock:
             data = self._read()
-            row = next((m for m in data["movies"] if m["amc_movie_id"] == movie["amc_movie_id"]), None)
+            row = next((m for m in data["movies"] if m["amc_movie_id"] == movie["amc_movie_id"]
+                        and not m.get("dupe_of")), None)
             if row is None:
                 row = {
                     "id": data["next_id"], "amc_movie_id": movie["amc_movie_id"],
@@ -430,7 +461,8 @@ class LocalStore:
     def restore_movie(self, snap):
         with self._lock:
             data = self._read()
-            row = next((m for m in data["movies"] if m["amc_movie_id"] == snap.get("amc_movie_id")), None)
+            row = next((m for m in data["movies"] if m["amc_movie_id"] == snap.get("amc_movie_id")
+                        and not m.get("dupe_of")), None)
             if row is None:
                 row = {k: snap.get(k) for k in ("amc_movie_id", "title", "users", "notes", "movie_url", *ROW_FIELDS, *PICK_FIELDS)}
                 row["id"] = data["next_id"]
@@ -441,6 +473,7 @@ class LocalStore:
                 row["users"] += [u for u in snap.get("users") or [] if u not in row["users"]]
             row["dates"] = sorted({*map(str, row["dates"]), *map(str, snap.get("dates") or [])})
             self._write(data)
+            return row["id"]
 
     def remove_from_tracker(self, user_name, amc_movie_id):
         with self._lock:
@@ -452,7 +485,8 @@ class LocalStore:
                     if not m["users"]:
                         continue
                 keep.append(m)
-            data["movies"] = keep
+            gone = {m["id"] for m in data["movies"]} - {m["id"] for m in keep}
+            data["movies"] = [m for m in keep if m.get("dupe_of") not in gone]
             self._write(data)
 
     def add_dates(self, movie_id, dates):
@@ -466,8 +500,24 @@ class LocalStore:
     def delete_movie(self, movie_id):
         with self._lock:
             data = self._read()
-            data["movies"] = [m for m in data["movies"] if m["id"] != movie_id]
+            data["movies"] = [m for m in data["movies"] if m["id"] != movie_id and m.get("dupe_of") != movie_id]
             self._write(data)
+
+    def add_extra(self, movie_id, fields=None):
+        with self._lock:
+            data = self._read()
+            main = next((m for m in data["movies"] if m["id"] == movie_id), None)
+            if main and main.get("dupe_of"):
+                main = next((m for m in data["movies"] if m["id"] == main["dupe_of"]), None)
+            if main is None:
+                return None
+            row = {k: main.get(k) for k in EXTRA_COPY}
+            row.update({"id": data["next_id"], "theater": "", "showtime": "", "dupe_of": main["id"], "dates": []})
+            row.update({k: v for k, v in (fields or {}).items() if k in EDITABLE})
+            data["next_id"] += 1
+            data["movies"].append(row)
+            self._write(data)
+            return row["id"]
 
     # runs
     def save_run(self, slug, meta, movies, png):
