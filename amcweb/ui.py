@@ -358,6 +358,37 @@ def _refresh_tracker_dates(store, run_movies):
     return changed
 
 
+def _sync_alist(store, amc_ids=None):
+    """Set A-List AVAIL from AMC for movies on the shared list (every movie that still has upcoming
+    dates, or just amc_ids). AMC's clear YES/NO overwrites what's there; unclear answers change nothing.
+    Returns how many rows changed. Never raises — a failed check just leaves the column alone."""
+    if demo_mode():
+        return 0
+    try:
+        rows = store.list_tracker()
+        if amc_ids is not None:
+            want = set(amc_ids)
+            rows = [r for r in rows if r["amc_movie_id"] in want]
+        else:
+            today = _today()
+            rows = [r for r in rows if not r["dates"] or max(r["dates"]) >= today]
+        flags = amc.AmcClient(secret("AMC_VENDOR_KEY")).a_list([r["amc_movie_id"] for r in rows])
+        changed = 0
+        for r in rows:
+            flag = flags.get(r["amc_movie_id"])
+            if flag is None:
+                continue
+            value = "YES" if flag else "NO"
+            if r.get("alist_available") != value:
+                store.update_movie(r["id"], {"alist_available": value})
+                changed += 1
+        if changed:
+            st.session_state["trk_ver"] = st.session_state.get("trk_ver", 0) + 1
+        return changed
+    except Exception:
+        return 0
+
+
 BATTERY = ["#22c55e", "#a3e635", "#facc15", "#fb923c", "#ef4444"]  # 0 green ... 4 red
 
 
@@ -564,6 +595,10 @@ def run_search(store, user, zip_code, count, days):
             n = _refresh_tracker_dates(store, results["movies"])
             if n:
                 st.write("📋 Added new show dates to {} movie{} on the shared list".format(n, "" if n == 1 else "s"))
+            st.write("🎟️ Checking A-List for the shared list…")
+            n = _sync_alist(store)
+            if n:
+                st.write("🎟️ Updated A-List AVAIL on {} row{}".format(n, "" if n == 1 else "s"))
             status.update(label="Found {} movies".format(len(results["movies"])),
                           state="complete", expanded=False)
             ok = True
@@ -617,6 +652,7 @@ def render_run(store, user, run_id, key, show_shot=True, toolbar=None):
         if m and action == "add":
             others = [u for u in tracked.get(mid, []) if u != user["display_name"]]
             store.add_to_tracker(user["display_name"], {**m, "dates": [to_date(d) for d in m["dates"]]})
+            _sync_alist(store, [m["amc_movie_id"]])
             st.toast(_blip(m["title"], "Added to the list",
                            "{} added it too!".format(_names(others)) if others else ""), icon="✅")
         elif m and action == "remove":
@@ -882,20 +918,76 @@ export default function (component) {
 _date_click = st.components.v2.component("amc_tracker_date_click", js=_DATE_CLICK_JS, isolate_styles=False)
 
 
-def _merged_showtimes(store, movie, place=None):
-    """Showtimes for a tracked movie from saved runs of one place (newest run wins), limited to its list dates."""
+def _run_window(run):
+    """The dates a run searched. Counted narrowly (the server may run on UTC while we're on Chicago
+    time), so a day is only treated as searched when it surely was."""
+    from datetime import datetime as _dt, timedelta as _td
+    from zoneinfo import ZoneInfo
+    try:
+        at = _dt.fromisoformat(str(run["run_at"]).replace("Z", "+00:00"))
+        if at.tzinfo is None:
+            at = at.replace(tzinfo=ZoneInfo("UTC"))
+        days = int(run.get("days") or 0)
+    except (TypeError, ValueError):
+        return None
+    if days < 1:
+        return None
+    start = max(at.astimezone(ZoneInfo("UTC")).date(), at.astimezone(ZoneInfo("America/Chicago")).date())
+    end = min(at.astimezone(ZoneInfo("UTC")).date(), at.astimezone(ZoneInfo("America/Chicago")).date()) \
+        + _td(days=days - 1)
+    return start, end
+
+
+def _current_showtimes(store, movie):
+    """Upcoming showtimes for a movie as of the latest searches.
+
+    For each theater and date, only the NEWEST saved run that searched that theater on that day counts —
+    even when the movie isn't in that run at all. So a showtime AMC cancelled (or a day the movie
+    stopped playing) drops off instead of lingering from an older run.
+    Returns ({tid: {"name", "dates": {date_str: shows}}}, {tid: theatre meta}, {tid: {places}})."""
+    from datetime import timedelta as _td
     today = _today()
-    keep = {str(d) for d in movie["dates"] if d >= today}  # nothing that has already passed
-    merged, info = {}, {}
-    for r in sorted(store.showtimes(movie["amc_movie_id"]), key=lambda r: str(r["run_at"]), reverse=True):
-        if place and r["place"] != place:
-            continue  # only the theaters from the search picked on the tracker
-        for t in r["meta_theatres"]:
+    results = {r.get("run_id"): r for r in store.showtimes(movie["amc_movie_id"])}
+    newest = {}  # (tid, date) -> run id of the newest run that searched it
+    info, places = {}, {}
+    for run in sorted(store.run_coverage(), key=lambda r: str(r["run_at"]), reverse=True):
+        place = location_of(run.get("zip"))
+        for t in run.get("theatres") or []:
             info.setdefault(str(t["id"]), t)
-        for tid, th in r["theatres"].items():
+            places.setdefault(str(t["id"]), set()).add(place)
+        win = _run_window(run)
+        if not win:
+            continue
+        d = max(win[0], today)
+        while d <= win[1]:
+            for t in run.get("theatres") or []:
+                newest.setdefault((str(t["id"]), str(d)), run["id"])
+            d += _td(days=1)
+    out = {}
+    for r in sorted(results.values(), key=lambda r: str(r["run_at"]), reverse=True):
+        for tid, th in (r.get("theatres") or {}).items():
             for d, shows in (th.get("dates") or {}).items():
-                if d in keep:
-                    merged.setdefault(tid, {"name": th["name"], "dates": {}})["dates"].setdefault(d, shows)
+                if to_date(d) < today or not shows:
+                    continue
+                owner = newest.get((str(tid), d))
+                if owner is not None and owner != r.get("run_id"):
+                    continue  # a newer search of this theater/day didn't have it (or had other times)
+                out.setdefault(str(tid), {"name": th.get("name", str(tid)), "dates": {}})["dates"] \
+                    .setdefault(d, shows)
+    return out, info, places
+
+
+def _merged_showtimes(store, movie, place=None):
+    """Current showtimes for a tracked movie at one place's theaters, limited to its list dates."""
+    keep = {str(d) for d in movie["dates"] if d >= _today()}
+    cur, info, places = _current_showtimes(store, movie)
+    merged = {}
+    for tid, th in cur.items():
+        if place and place not in places.get(tid, {place}):
+            continue  # only the theaters from the search picked on the tracker
+        dates = {d: v for d, v in th["dates"].items() if d in keep}
+        if dates:
+            merged[tid] = {"name": th["name"], "dates": dates}
     return merged, info
 
 
@@ -949,16 +1041,14 @@ def _movie_theaters(store, movie, place=None):
 
 def _movie_theater_formats(store, movie, place=None):
     """{short theater name: {'IMAX', 'Dolby'…}} for theaters with upcoming showtimes (one place)."""
-    today, out = _today(), {}
-    for r in store.showtimes(movie["amc_movie_id"]):
-        if place and r["place"] != place:
+    out = {}
+    cur, _info, places = _current_showtimes(store, movie)
+    for tid, th in cur.items():
+        if place and place not in places.get(tid, {place}):
             continue
-        for th in r["theatres"].values():
-            upcoming = [shows for d, shows in (th.get("dates") or {}).items() if to_date(d) >= today]
-            if upcoming:
-                fm = out.setdefault(short_theatre(th.get("name", "")), set())
-                fm.update(f for shows in upcoming for s in shows for f in (s.get("formats") or [])
-                          if f in ("IMAX", "Dolby"))
+        fm = out.setdefault(short_theatre(th.get("name", "")), set())
+        fm.update(f for shows in th["dates"].values() for s in shows for f in (s.get("formats") or [])
+                  if f in ("IMAX", "Dolby"))
     return out
 
 
@@ -1021,27 +1111,25 @@ def _pick_link(m):
 
 
 def _theater_showtimes(store, movie, theater):
-    """Upcoming showtimes for a movie at one theater (by short name), newest saved run wins:
+    """Current upcoming showtimes for a movie at one theater (by short name), as of the latest searches:
     [(label, date, time, aud, url)] in date/time order."""
-    today, seen, out = _today(), set(), []
-    for r in sorted(store.showtimes(movie["amc_movie_id"]), key=lambda r: str(r["run_at"]), reverse=True):
-        for th in r["theatres"].values():
-            if short_theatre(th.get("name", "")) != theater:
-                continue
-            for d, shows in (th.get("dates") or {}).items():
-                if to_date(d) < today:
+    seen, out = set(), []
+    cur, _info, _places = _current_showtimes(store, movie)
+    for th in cur.values():
+        if short_theatre(th.get("name", "")) != theater:
+            continue
+        for d, shows in th["dates"].items():
+            for s in shows:
+                if (d, s["time"]) in seen:
                     continue
-                for s in shows:
-                    if (d, s["time"]) in seen:
-                        continue
-                    seen.add((d, s["time"]))
-                    prem = [f.upper() for f in ("IMAX", "Dolby") if f in (s.get("formats") or [])]
-                    label = "{} · {}{}{}".format(to_date(d).strftime("%a %b %-d"), s["time"],
-                                                 " · T{}".format(s["aud"]) if s.get("aud") is not None else "",
-                                                 "".join(" " + p for p in prem))
-                    out.append((label, d, s.get("sort") or _time_key(s["time"]), s.get("url"),
-                                {"theater": th.get("name", theater), "time": s["time"], "aud": s.get("aud"),
-                                 "premium": prem[0] if prem else None}))
+                seen.add((d, s["time"]))
+                prem = [f.upper() for f in ("IMAX", "Dolby") if f in (s.get("formats") or [])]
+                label = "{} · {}{}{}".format(to_date(d).strftime("%a %b %-d"), s["time"],
+                                             " · T{}".format(s["aud"]) if s.get("aud") is not None else "",
+                                             "".join(" " + p for p in prem))
+                out.append((label, d, s.get("sort") or _time_key(s["time"]), s.get("url"),
+                            {"theater": th.get("name", theater), "time": s["time"], "aud": s.get("aud"),
+                             "premium": prem[0] if prem else None}))
     out.sort(key=lambda x: (x[1], x[2]))
     return out
 
@@ -1257,7 +1345,7 @@ def settings(store, user):
     st.number_input("Days to search", min_value=1, max_value=120, step=1, key="set_days")
     st.caption("Saved defaults: {} · {} days".format(
         "ZIP {} · {} theaters".format(user["zip"], user["theatre_count"]) if user.get("zip")
-        else "default 4 theaters", user["days"]))
+        else "default theaters", user["days"]))
 
     valid = (not z) or bool(re.fullmatch(r"\d{5}", z))
     if not valid:

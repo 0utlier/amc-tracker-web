@@ -145,6 +145,23 @@ class AmcClient:
             page += 1
         return rows
 
+    def a_list(self, movie_ids) -> dict:
+        """{movie id: True/False} from AMC's movie-level availableForAList flag.
+        Movies AMC didn't answer clearly (lookup failed, flag missing) are left out."""
+        def one(mid):
+            try:
+                data = self._get("/v2/movies/{}".format(int(mid)), quiet404=True)
+            except (AmcError, requests.RequestException, ValueError, TypeError):
+                return mid, None
+            flag = (data or {}).get("availableForAList")
+            return mid, flag if isinstance(flag, bool) else None
+
+        ids = list(dict.fromkeys(i for i in movie_ids if i))
+        if not ids:
+            return {}
+        with ThreadPoolExecutor(max_workers=self.workers) as pool:
+            return {mid: flag for mid, flag in pool.map(one, ids) if flag is not None}
+
     def scan(self, theatres: list[dict], days: int, progress=None) -> dict:
         """theatres: [{id, name, miles, color}]. Returns the run's results dict."""
         today = date.today()

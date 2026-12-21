@@ -323,11 +323,15 @@ class SupabaseStore:
                 out.setdefault(r["amc_movie_id"], r["runtime"])
         return out
 
+    def run_coverage(self):
+        """Every kept run (everyone's): which theaters it searched, when, and for how many days."""
+        return self.db.table("runs").select("id, run_at, zip, days, theatres").execute().data
+
     def showtimes(self, amc_movie_id):
-        """Saved showtimes for one movie from everyone's kept runs: [{run_at, meta_theatres, theatres}]."""
-        rows = (self.db.table("run_results").select("theatres, runs(run_at, theatres, zip)")
+        """Saved showtimes for one movie from everyone's kept runs: [{run_id, run_at, meta_theatres, theatres}]."""
+        rows = (self.db.table("run_results").select("run_id, theatres, runs(run_at, theatres, zip)")
                 .eq("amc_movie_id", amc_movie_id).execute().data)
-        return [{"run_at": (r.get("runs") or {}).get("run_at", ""),
+        return [{"run_id": r.get("run_id"), "run_at": (r.get("runs") or {}).get("run_at", ""),
                  "place": location_of((r.get("runs") or {}).get("zip")),
                  "meta_theatres": (r.get("runs") or {}).get("theatres") or [],
                  "theatres": r.get("theatres") or {}} for r in rows]
@@ -599,10 +603,13 @@ class LocalStore:
         return {r["amc_movie_id"]: r["runtime"] for r in self._read()["run_results"]
                 if r.get("amc_movie_id") in want and r.get("runtime")}
 
+    def run_coverage(self):
+        return [{k: r.get(k) for k in ("id", "run_at", "zip", "days", "theatres")} for r in self._read()["runs"]]
+
     def showtimes(self, amc_movie_id):
         data = self._read()
         runs = {r["id"]: r for r in data["runs"]}
-        return [{"run_at": runs[r["run_id"]]["run_at"], "place": location_of(runs[r["run_id"]].get("zip")),
+        return [{"run_id": r["run_id"], "run_at": runs[r["run_id"]]["run_at"], "place": location_of(runs[r["run_id"]].get("zip")),
                  "meta_theatres": runs[r["run_id"]].get("theatres") or [], "theatres": r.get("theatres") or {}}
                 for r in data["run_results"] if r.get("amc_movie_id") == amc_movie_id and r["run_id"] in runs]
 
