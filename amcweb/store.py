@@ -94,6 +94,16 @@ def movie_note(movie) -> str:
                      "Dolby" in (movie.get("formats") or []))
 
 
+_AUTO_PART = re.compile(r"^(IMAX|DOLBY|ONLY .+|Only one theater)$")
+
+
+def merge_auto_note(notes: str, auto: str) -> str:
+    """Swap the automatic part of a note (IMAX / DOLBY / ONLY NewCity) for a fresh one,
+    keeping anything people typed: 'IMAX; seats G7-8' + 'ONLY NewCity' -> 'ONLY NewCity; seats G7-8'."""
+    mine = [p for p in (x.strip() for x in (notes or "").split(";")) if p and not _AUTO_PART.match(p)]
+    return "; ".join(([auto] if auto else []) + mine)
+
+
 def _now_iso():
     return datetime.now(timezone.utc).isoformat()
 

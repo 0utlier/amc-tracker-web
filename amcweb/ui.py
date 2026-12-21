@@ -9,7 +9,7 @@ import pandas as pd
 import streamlit as st
 
 from . import amc, exports, report, snapshot
-from .store import location_label, location_of, short_theatre
+from .store import location_label, location_of, merge_auto_note, movie_note, short_theatre
 from .config import secret, truthy
 from .datefmt import compact, copy_line, friday_week_ranges, length_label, month_label, parse, showtime_date, to_date
 
@@ -344,14 +344,24 @@ def _fill_lengths(store, movies):
         pass  # before update_7.sql is run there's nowhere to store it; the column just stays blank
 
 
-def _refresh_tracker_dates(store, run_movies):
-    """Movies already on the shared list get any new show dates this run found."""
-    found = {m.get("amc_movie_id"): {to_date(d) for d in m["dates"]} for m in run_movies}
+def _refresh_tracker_dates(store, run_movies, zip_code=None):
+    """Movies already on the shared list get any new show dates this run found.
+    After a default-theater search, their automatic notes (IMAX / DOLBY / ONLY NewCity) are
+    refreshed too, so 'ONLY …' stays right as theaters add or drop a movie. Typed notes are kept."""
+    found = {m.get("amc_movie_id"): m for m in run_movies}
+    default_search = location_of(zip_code) == "default"
     changed = 0
     for t in store.list_tracker():
+        m = found.get(t["amc_movie_id"])
+        if m is None:
+            continue
+        if default_search:
+            note = merge_auto_note(t.get("notes") or "", movie_note(m))
+            if note != (t.get("notes") or ""):
+                store.update_movie(t["id"], {"notes": note})
         if t.get("dupe_of"):
             continue  # extra showings share their movie's dates
-        new = found.get(t["amc_movie_id"], set()) - set(t["dates"])
+        new = {to_date(d) for d in m["dates"]} - set(t["dates"])
         if new:
             store.add_dates(t["id"], sorted(new))
             changed += 1
@@ -592,7 +602,7 @@ def run_search(store, user, zip_code, count, days):
             png = snapshot.render(user["display_name"], meta, results["movies"], st.context.timezone)
             run_id = store.save_run(user["slug"], meta, results["movies"], png)
             st.session_state["current_run"] = run_id
-            n = _refresh_tracker_dates(store, results["movies"])
+            n = _refresh_tracker_dates(store, results["movies"], zip_code)
             if n:
                 st.write("📋 Added new show dates to {} movie{} on the shared list".format(n, "" if n == 1 else "s"))
             st.write("🎟️ Checking A-List for the shared list…")
