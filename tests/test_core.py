@@ -112,3 +112,27 @@ def test_build_results_from_api_shapes():
     m = res["movies"][0]
     assert res["empty_days"] == 1 and m["is_imax"] and m["theatre_count"] == 2
     assert [s["time"] for s in m["theatres"]["1"]["dates"]["2026-12-01"]] == ["1:00 PM", "7:30 PM"]
+
+
+def test_auto_note_refresh_keeps_typed_text():
+    from amcweb.store import merge_auto_note
+    assert merge_auto_note("IMAX; seats G7-8", "ONLY NewCity") == "ONLY NewCity; seats G7-8"
+    assert merge_auto_note("ONLY Village Crossing; bring cash", "IMAX") == "IMAX; bring cash"
+    assert merge_auto_note("Only one theater", "") == ""
+    assert merge_auto_note("only if Kevin can go", "ONLY River East") == "ONLY River East; only if Kevin can go"
+    assert merge_auto_note("", "") == ""
+
+
+def test_search_refreshes_only_note(tmp_path, monkeypatch):
+    from amcweb import ui
+    s = LocalStore(tmp_path)
+    s.add_to_tracker("JD", _movie(1, "A", D(1), tc=2))          # was at 2 theaters when added
+    row = s.list_tracker()[0]
+    s.update_movie(row["id"], {"notes": "seats G7-8"})
+    s.add_extra(row["id"])
+    run = [{"amc_movie_id": 1, "dates": ["2026-12-01"], "theatre_count": 1, "is_imax": True, "formats": ["IMAX"],
+            "theatres": {"3": {"name": "AMC NewCity 14", "dates": {}}}}]
+    ui._refresh_tracker_dates(s, run, "60614")                  # a ZIP search: notes untouched
+    assert {r["notes"] for r in s.list_tracker()} == {"seats G7-8"}
+    ui._refresh_tracker_dates(s, run, None)                     # default theaters
+    assert {r["notes"] for r in s.list_tracker()} == {"IMAX; ONLY NewCity; seats G7-8"}
