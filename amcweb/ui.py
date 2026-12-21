@@ -1030,7 +1030,8 @@ def _showtimes_dialog(store, movie, place=None, opened=""):
     if not merged:
         st.info("No saved showtimes for these dates from {} yet. They'll appear after a search "
                 "there includes this movie.".format(location_label(place) if place else "any search"))
-    st.html(report.showtimes_panel(merged, info, other, show_aud=show_aud))
+    st.html(report.showtimes_panel(merged, info, other, show_aud=show_aud,
+                                   dim=[f for f in report.PREMIUM if on and f not in on]))
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -1151,13 +1152,14 @@ def _theater_showtimes(store, movie, theater):
     return out
 
 
-def _style_showtime(label):
-    """'Tue Dec 8 · 7:20 PM · T2 IMAX' -> the same with IMAX/DOLBY drawn as badges."""
+def _style_showtime(label, dim=()):
+    """'Tue Dec 8 · 7:20 PM · T2 IMAX' -> the same with IMAX/DOLBY drawn as badges.
+    dim: formats the IMAX/DOLBY-only switches aren't showing, drawn in plain grey instead."""
     out = label
     if out.endswith(" DOLBY"):
-        out = out[:-6] + " :blue-background[***DOLBY***]"
+        out = out[:-6] + (" :gray[*DOLBY*]" if "DOLBY" in dim else " :blue-background[***DOLBY***]")
     if " IMAX" in out:
-        out = out.replace(" IMAX", " :gray-background[***IMAX***]", 1)
+        out = out.replace(" IMAX", " :gray[*IMAX*]" if "IMAX" in dim else " :gray-background[***IMAX***]", 1)
     return out
 
 
@@ -1193,7 +1195,8 @@ def _pick_dialog(store, movie, opened=""):
         current = movie.get("showtime")
         choice = st.radio("Showtime", labels, index=labels.index(current) if current in labels else None,
                           key="pick_{}_{}".format(movie["id"], opened), label_visibility="collapsed",
-                          format_func=_style_showtime)
+                          format_func=lambda l: _style_showtime(l, [p for p in ("IMAX", "DOLBY")
+                                                                      if on and p not in on]))
         url = next((s[3] for s in shows if s[0] == choice), None)
         info = next((s[4] for s in shows if s[0] == choice), None)
         if info:  # a ready-to-paste line; the copy button is at the right end of the box

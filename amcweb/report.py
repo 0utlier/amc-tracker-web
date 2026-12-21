@@ -80,6 +80,7 @@ CSS = """
 .amcr .fmt{display:inline-block;font-weight:700;border-radius:4px;letter-spacing:.06em;font-size:.58rem;padding:2px 5px}
 .amcr .f-imax{background:#000;color:#fff;font-style:italic;letter-spacing:.12em}
 .amcr .f-dolby{background:#1d4ed8;color:#fff;font-style:italic;letter-spacing:.12em}
+.amcr .fmt.off{background:#3a3a48;color:#9a9aab}  /* a format the IMAX/DOLBY-only switches aren't showing */
 .amcr .f-screenx{background:#1a0550;color:#c8b8ff}
 .amcr .f-4dx{background:#c0310a;color:#fff}
 .amcr .f-plf{background:#0a3060;color:#afd4ff}
@@ -272,6 +273,8 @@ _PREM_CLICK = (
     "return sel.some(function(s){return p.indexOf(s)>=0})}"
     "mo.querySelectorAll('.st').forEach(function(x){x.classList.toggle('v',ok(x))});"
     "mo.querySelectorAll('.date-chip,.modal-theatre').forEach(function(x){x.style.display=ok(x)?'':'none'});"
+    "mo.querySelectorAll('.fmt.f-imax,.fmt.f-dolby').forEach(function(x){"
+    "var f=x.classList.contains('f-imax')?'IMAX':'Dolby';x.classList.toggle('off',sel.length>0&&sel.indexOf(f)<0)});"
 )
 
 
@@ -282,7 +285,9 @@ def only_formats(theatres, formats):
         dates = {d: kept for d, shows in th["dates"].items()
                  if (kept := [s for s in shows if set(_prem_of(s)) & set(formats)])}
         if dates:
-            out[tid] = {**th, "dates": dates}
+            # remember each day's formats before filtering, so its badges still show (greyed out)
+            day_formats = {d: sorted({f for s in th["dates"][d] for f in _prem_of(s)}) for d in dates}
+            out[tid] = {**th, "dates": dates, "day_formats": day_formats}
     return out
 
 
@@ -309,7 +314,8 @@ def _theatre_sections(theatres, theatre_info, show_times, show_aud=False):
         dist = " · {:.1f} mi".format(miles) if miles is not None else ""
         chips = []
         for d, shows in sorted(th["dates"].items()):
-            day_fmts = premium_badges({f for s in shows for f in (s.get("formats") or [])})
+            day_fmts = premium_badges((th.get("day_formats") or {}).get(d)
+                                      or {f for s in shows for f in (s.get("formats") or [])})
             auds = {s.get("aud") for s in shows}
             day_aud = next(iter(auds)) if show_aud and len(auds) == 1 and None not in auds else None
             per_time = show_aud and day_aud is None
@@ -573,9 +579,13 @@ def has_auditoriums(theatres) -> bool:
                for shows in (th.get("dates") or {}).values() for s in shows)
 
 
-def showtimes_panel(theatres, theatre_info, other_dates=(), show_aud=False) -> str:
-    """The pop-up content for a movie on the shared list: every theatre, date and time."""
+def showtimes_panel(theatres, theatre_info, other_dates=(), show_aud=False, dim=()) -> str:
+    """The pop-up content for a movie on the shared list: every theatre, date and time.
+    dim: formats whose badges are greyed out (the IMAX/DOLBY-only switches aren't showing them)."""
     secs = _theatre_sections(theatres, theatre_info, show_times=True, show_aud=show_aud)
+    for f in dim:
+        cls = 'class="fmt f-{}"'.format(FMT_CSS.get(f, ""))
+        secs = [x.replace(cls, cls[:-1] + ' off"') for x in secs]
     if other_dates:
         chips = "".join('<div class="date-chip"><div class="d">{}</div></div>'.format(_fmt_date(d))
                         for d in sorted(other_dates))
