@@ -129,6 +129,15 @@ CSS = """
 .amcr .aud{font-size:.86em;color:#b5b5c4;opacity:.85;margin-left:3px;font-weight:500;
   letter-spacing:.02em;white-space:nowrap}
 .amcr .date-chip .t{font-size:.66rem;color:var(--muted)}
+.amcr .date-chip .t .st{display:none}
+.amcr .date-chip .t .st.v{display:inline}
+.amcr .date-chip .t .st.v ~ .st.v::before{content:", "}
+.amcr .prem-row{display:flex;gap:8px;flex-wrap:wrap;margin:-6px 0 14px}
+.amcr .prem-pill{background:var(--surface);color:var(--muted);border:1px solid rgba(255,255,255,.15);
+  border-radius:20px;padding:5px 12px;font-size:.74rem;cursor:pointer;font-family:inherit;font-weight:600}
+.amcr .prem-pill:hover{color:var(--text)}
+.amcr .prem-pill.on{color:#fff;background:#111;border-color:#fff}
+.amcr .prem-pill.dolby.on{background:#1d4ed8;border-color:#93c5fd}
 .amcr .date-chip .t a{text-decoration:underline;text-decoration-color:rgba(255,255,255,.2)}
 .amcr .date-chip .t a:hover{color:var(--text)}
 .amcr .empty{color:var(--muted);font-size:.9rem;text-align:center;padding:24px;
@@ -245,6 +254,33 @@ def poster_thumb(url: str) -> str:
     return url
 
 
+def _prem_of(s):
+    return [f for f in PREMIUM if f in (s.get("formats") or [])]
+
+
+# Runs in the pop-up itself (works in the frame, on phones and in the downloaded file):
+# switches the pill, then shows only the times / days / theatres with the chosen format(s).
+_PREM_CLICK = (
+    "var b=this,mo=b.closest('.modal');b.classList.toggle('on');"
+    "var sel=[].map.call(mo.querySelectorAll('.prem-pill.on'),function(x){return x.dataset.p});"
+    "function ok(el){if(!sel.length)return true;var p=(el.dataset.p||'').split(' ');"
+    "return sel.some(function(s){return p.indexOf(s)>=0})}"
+    "mo.querySelectorAll('.st').forEach(function(x){x.classList.toggle('v',ok(x))});"
+    "mo.querySelectorAll('.date-chip,.modal-theatre').forEach(function(x){x.style.display=ok(x)?'':'none'});"
+    "event.stopPropagation();"
+)
+
+
+def _prem_pills(theatres) -> str:
+    """'IMAX only' / 'DOLBY only' switches for a movie pop-up — only for formats it actually has."""
+    have = {f for th in theatres.values() for shows in (th.get("dates") or {}).values()
+            for s in shows for f in _prem_of(s)}
+    pills = ['<button class="prem-pill {c}" data-p="{p}" onclick="{js}">{l} only</button>'.format(
+        c=FMT_CSS.get(f, "imax"), p=f, js=_PREM_CLICK, l=FMT_LABEL.get(f, f).upper())
+        for f in PREMIUM if f in have]
+    return '<div class="prem-row">{}</div>'.format("".join(pills)) if pills else ""
+
+
 def _theatre_sections(theatres, theatre_info, show_times, show_aud=False):
     """Per theatre: coloured name, then a chip per date (date links to that day's AMC
     showtimes page; times, when shown, link to tickets). show_aud adds theater numbers
@@ -268,21 +304,23 @@ def _theatre_sections(theatres, theatre_info, show_times, show_aud=False):
                      if s.get("url") else _e(s["time"]))
                 if per_time and s.get("aud") is not None:
                     t += '<span class="aud">T{}</span>'.format(_e(s["aud"]))
-                return t
-            times = ", ".join(_one(s) for s in shows)
+                return '<span class="st v" data-p="{}">{}</span>'.format(" ".join(_prem_of(s)), t)
+            times = "".join(_one(s) for s in shows)
             label = _fmt_date(d)
             if info.get("url"):
                 label = '<a class="dlink" href="{}/showtimes?date={}" target="_blank" rel="noopener">{}</a>'.format(
                     _e(info["url"]), _e(str(d)[:10]), label)
             if day_aud is not None:
                 label += '<span class="aud">T{}</span>'.format(_e(day_aud))
-            chips.append('<div class="date-chip"><div class="d">{}{}</div>{}</div>'.format(
-                label, day_fmts,
+            chips.append('<div class="date-chip" data-p="{}"><div class="d">{}{}</div>{}</div>'.format(
+                " ".join(f for f in PREMIUM if any(f in _prem_of(s) for s in shows)), label, day_fmts,
                 '<div class="t">{}</div>'.format(times) if show_times else ""))
+        th_p = " ".join(f for f in PREMIUM if any(f in _prem_of(s) for shows in th["dates"].values()
+                                                       for s in shows))
         sections.append(
-            '<div class="modal-theatre"><div class="modal-theatre-label" style="color:{c}">'
+            '<div class="modal-theatre" data-p="{p}"><div class="modal-theatre-label" style="color:{c}">'
             '<span class="modal-tdot" style="background:{c}"></span>{n}{d}</div>'
-            '<div class="date-chips">{chips}</div></div>'.format(c=color, n=_e(th["name"]), d=dist,
+            '<div class="date-chips">{chips}</div></div>'.format(p=th_p, c=color, n=_e(th["name"]), d=dist,
                                                                   chips="".join(chips)))
 
     return sections
@@ -326,9 +364,9 @@ def _card_and_modal(prefix, m, theatre_info, is_new, show_times=False, interacti
         '<div class="amcr-overlay" id="{sid}"><div class="modal">'
         '<button class="modal-close" data-amcr-close="1" aria-label="Close">&times;</button>'
         '<div class="modal-h">{lo}{title}{lc}</div><div class="modal-meta">{meta}</div>{listinfo}'
-        '<div class="section-label">{tc} theatre{tpl} &middot; {td} show date{dpl}</div>{sections}'
+        '<div class="section-label">{tc} theatre{tpl} &middot; {td} show date{dpl}</div>{pills}{sections}'
         '</div></div>'
-    ).format(sid=sid, title=title, meta=meta, lo=lo, lc=lc, tc=tc, listinfo=_modal_list_info(m, interactive), tpl="" if tc == 1 else "s",
+    ).format(pills=_prem_pills(theatres), sid=sid, title=title, meta=meta, lo=lo, lc=lc, tc=tc, listinfo=_modal_list_info(m, interactive), tpl="" if tc == 1 else "s",
              td=total_dates, dpl="" if total_dates == 1 else "s", sections="".join(sections))
 
     card = (

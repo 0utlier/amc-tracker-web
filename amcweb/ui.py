@@ -1139,7 +1139,7 @@ def _theater_showtimes(store, movie, theater):
                                              "".join(" " + p for p in prem))
                 out.append((label, d, s.get("sort") or _time_key(s["time"]), s.get("url"),
                             {"theater": th.get("name", theater), "time": s["time"], "aud": s.get("aud"),
-                             "premium": prem[0] if prem else None}))
+                             "premium": prem[0] if prem else None, "premiums": prem}))
     out.sort(key=lambda x: (x[1], x[2]))
     return out
 
@@ -1170,7 +1170,14 @@ def _pick_dialog(store, movie, opened=""):
         st.info("Pick a THEATER in that row first, then click SHOWTIME again.")
         return
     shows = _theater_showtimes(store, movie, theater)
-    st.caption("Upcoming showtimes at **{}**".format(theater))
+    head = st.container(horizontal=True, vertical_alignment="center", horizontal_alignment="distribute")
+    head.caption("Upcoming showtimes at **{}**".format(theater))
+    # "IMAX only" / "DOLBY only" — offered only when there are such showings; a fresh key per opening
+    # so they always start switched off
+    on = [p for p in ("IMAX", "DOLBY") if any(p in s[4]["premiums"] for s in shows)
+          and head.toggle("{} only".format(p), value=False, key="prem_{}_{}_{}".format(p, movie["id"], opened))]
+    if on:
+        shows = [s for s in shows if set(s[4]["premiums"]) & set(on)]
     if not shows:
         st.info("No saved upcoming showtimes for this movie at {}. They come from searches that include "
                 "that theater.".format(theater))
