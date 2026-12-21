@@ -132,12 +132,17 @@ CSS = """
 .amcr .date-chip .t .st{display:none}
 .amcr .date-chip .t .st.v{display:inline}
 .amcr .date-chip .t .st.v ~ .st.v::before{content:", "}
-.amcr .prem-row{display:flex;gap:8px;flex-wrap:wrap;margin:-6px 0 14px}
-.amcr .prem-pill{background:var(--surface);color:var(--muted);border:1px solid rgba(255,255,255,.15);
-  border-radius:20px;padding:5px 12px;font-size:.74rem;cursor:pointer;font-family:inherit;font-weight:600}
-.amcr .prem-pill:hover{color:var(--text)}
-.amcr .prem-pill.on{color:#fff;background:#111;border-color:#fff}
-.amcr .prem-pill.dolby.on{background:#1d4ed8;border-color:#93c5fd}
+.amcr .prem-row{display:flex;gap:18px;flex-wrap:wrap;margin:-6px 0 14px}
+.amcr .prem-sw{display:inline-flex;align-items:center;gap:8px;cursor:pointer;font-size:.8rem;color:var(--text);
+  user-select:none}
+.amcr .prem-sw input{position:absolute;opacity:0;width:0;height:0}
+.amcr .prem-sw .trk{width:30px;height:16px;border-radius:8px;background:#5a5a6e;position:relative;
+  transition:background .15s;flex-shrink:0}
+.amcr .prem-sw .trk::after{content:"";position:absolute;top:2px;left:2px;width:12px;height:12px;border-radius:50%;
+  background:#fff;transition:left .15s}
+.amcr .prem-sw input:checked + .trk{background:#e94560}
+.amcr .prem-sw input:checked + .trk::after{left:16px}
+.amcr .prem-sw input:focus-visible + .trk{outline:2px solid #e94560;outline-offset:2px}
 .amcr .date-chip .t a{text-decoration:underline;text-decoration-color:rgba(255,255,255,.2)}
 .amcr .date-chip .t a:hover{color:var(--text)}
 .amcr .empty{color:var(--muted);font-size:.9rem;text-align:center;padding:24px;
@@ -261,23 +266,33 @@ def _prem_of(s):
 # Runs in the pop-up itself (works in the frame, on phones and in the downloaded file):
 # switches the pill, then shows only the times / days / theatres with the chosen format(s).
 _PREM_CLICK = (
-    "var b=this,mo=b.closest('.modal');b.classList.toggle('on');"
-    "var sel=[].map.call(mo.querySelectorAll('.prem-pill.on'),function(x){return x.dataset.p});"
+    "var mo=this.closest('.modal');"
+    "var sel=[].map.call(mo.querySelectorAll('.prem-sw input:checked'),function(x){return x.dataset.p});"
     "function ok(el){if(!sel.length)return true;var p=(el.dataset.p||'').split(' ');"
     "return sel.some(function(s){return p.indexOf(s)>=0})}"
     "mo.querySelectorAll('.st').forEach(function(x){x.classList.toggle('v',ok(x))});"
     "mo.querySelectorAll('.date-chip,.modal-theatre').forEach(function(x){x.style.display=ok(x)?'':'none'});"
-    "event.stopPropagation();"
 )
+
+
+def only_formats(theatres, formats):
+    """Just the showings in any of these formats (e.g. ['IMAX']); days and theatres left empty drop out."""
+    out = {}
+    for tid, th in theatres.items():
+        dates = {d: kept for d, shows in th["dates"].items()
+                 if (kept := [s for s in shows if set(_prem_of(s)) & set(formats)])}
+        if dates:
+            out[tid] = {**th, "dates": dates}
+    return out
 
 
 def _prem_pills(theatres) -> str:
     """'IMAX only' / 'DOLBY only' switches for a movie pop-up — only for formats it actually has."""
     have = {f for th in theatres.values() for shows in (th.get("dates") or {}).values()
             for s in shows for f in _prem_of(s)}
-    pills = ['<button class="prem-pill {c}" data-p="{p}" onclick="{js}">{l} only</button>'.format(
-        c=FMT_CSS.get(f, "imax"), p=f, js=_PREM_CLICK, l=FMT_LABEL.get(f, f).upper())
-        for f in PREMIUM if f in have]
+    pills = ['<label class="prem-sw"><input type="checkbox" data-p="{p}" onchange="{js}">'
+             '<span class="trk"></span>{l} only</label>'.format(p=f, js=_PREM_CLICK, l=FMT_LABEL.get(f, f).upper())
+             for f in PREMIUM if f in have]
     return '<div class="prem-row">{}</div>'.format("".join(pills)) if pills else ""
 
 

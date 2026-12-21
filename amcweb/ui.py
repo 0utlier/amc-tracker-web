@@ -1017,6 +1017,13 @@ def _showtimes_dialog(store, movie, place=None, opened=""):
         show_aud = line.toggle("Show theater numbers", value=False, key="aud_{}_{}".format(movie["id"], opened))
     covered = {d for th in merged.values() for d in th["dates"]}
     other = [d for d in movie["dates"] if d >= _today() and str(d) not in covered]
+    # "IMAX only" / "DOLBY only", like the showtime picker — only when there are such showings
+    have = {f for th in merged.values() for shows in th["dates"].values() for x in shows
+            for f in (x.get("formats") or []) if f in report.PREMIUM}
+    on = [f for f in report.PREMIUM if f in have and line.toggle(
+        "{} only".format(f.upper()), value=False, key="dprem_{}_{}_{}".format(f, movie["id"], opened))]
+    if on:
+        merged = report.only_formats(merged, on)
     if place:
         st.caption("Showtimes from **{}** searches (change it with the dropdown on the tracker)."
                    .format(location_label(place)))
